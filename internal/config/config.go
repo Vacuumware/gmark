@@ -77,6 +77,9 @@ func TokenPath(dataDir string) string { return filepath.Join(dataDir, "token") }
 // MarksDir returns the directory holding mark files in dataDir.
 func MarksDir(dataDir string) string { return filepath.Join(dataDir, "marks") }
 
+// MarksLockPath returns the path of the lock file that serializes mark writes and deletes.
+func MarksLockPath(dataDir string) string { return filepath.Join(dataDir, "marks.lock") }
+
 // Load reads and validates <dataDir>/config.json.
 func Load(dataDir string) (*Config, error) {
 	path := ConfigPath(dataDir)
