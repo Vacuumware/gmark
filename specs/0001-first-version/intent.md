@@ -21,7 +21,7 @@ The loop:
 3. **Server**: one small Go program that serves the overlay and stores each mark as a plain JSON file.
 4. **Access**: the server prints an enable link containing a secret token. The overlay keeps the token, removes it from the address bar, and sends it in a request header. Only listed site origins are accepted. The token can be rotated.
 5. **Notify hook**: an optional command runs when a new mark is saved.
-6. **MCP**: small MCP tools in the same Go program lets an agent list marks, get one mark, and delete one mark.
+6. **MCP**: small MCP tools in the same Go program let an agent list marks, get one mark, and delete one mark.
 
 ## Out of Scope for the First Working Version
 - Screenshots of marks (deferred; see `VISION.md`).
