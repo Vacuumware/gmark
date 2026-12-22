@@ -310,7 +310,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 
 - The overlay sends `POST /marks` with a 10 second timeout (`AbortController`) and enters **saving**: the capture layer stays, so the page does not react, and new gestures and the corner button are ignored until the request ends.
 - On success, it draws the new numbered mark, returns to idle, and shows the corner button.
-- A 401 is handled by the rules in §5.2 step 5 first: if the overlay turns off, no message is shown and marks are not reloaded; if it switches to a newer stored token, it returns to idle and reloads the saved marks with that token; if the 401 is stale, saving ends normally by returning to idle and reloading marks. Other rejections with a 4xx status show "mark not saved" near the corner button. On a 5xx status, timeout, or network error, the server may still have saved the mark, so it shows "save not confirmed; reload to check". In both cases it returns to idle, reloads the saved marks for the page, and retries nothing automatically.
+- A 401 is handled by the rules in §5.2 step 5 first: if the overlay turns off, no message is shown and marks are not reloaded; if it switches to a newer stored token, it returns to idle and reloads the saved marks with that token; if the 401 is stale, the mark was still rejected, so it shows "mark not saved", returns to idle, and reloads marks. Other rejections with a 4xx status show "mark not saved" near the corner button. On a 5xx status, timeout, or network error, the server may still have saved the mark, so it shows "save not confirmed; reload to check". In both cases it returns to idle, reloads the saved marks for the page, and retries nothing automatically.
 
 ### 7.8 Numbered marks
 
