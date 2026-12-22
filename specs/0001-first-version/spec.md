@@ -149,8 +149,8 @@ gmark token rotate [--data <dir>]   replace the token with a new one
 gmark help
 ```
 
-- `serve` creates the data directory and `marks/` if missing. If `token` is missing, it creates one (§5.1). `serve` never prints the token or enable links; it prints the listen address and tells the owner to run `gmark link`. This keeps the token out of service logs (AGENTS.md: never log the token).
-- `link` and `token rotate` need a valid `config.json`. `link` creates the data directory and the token if they are missing.
+- `serve` needs a valid `config.json`; if it is missing, it stops with an error that names the path to create. It creates `marks/` if missing. If `token` is missing, it creates one (§5.1). `serve` never prints the token or enable links; it prints the listen address and tells the owner to run `gmark link`. This keeps the token out of service logs (AGENTS.md: never log the token).
+- `link` and `token rotate` need a valid `config.json`. `link` creates the token if it is missing.
 - Exit code 0 on success, 1 on error, 2 on usage error. Errors go to stderr in plain English.
 
 ## 5. Token and Enable Link
@@ -159,8 +159,8 @@ gmark help
 
 - 32 random bytes from `crypto/rand`, encoded as unpadded base64url (43 characters).
 - Stored in `<data>/token` with mode 0600.
-- **First creation**: `serve` and `link` create a missing token the same way. The new token is written completely to a temporary file, then published with `os.Link` to `token`, which fails if `token` already exists. If it exists, the temporary file is dropped and the existing token is read. So two processes starting at once end up with the same token, and no reader sees a partial token.
-- **Rotation** writes a new token to a temporary file and renames it over `token`.
+- **First creation**: `serve` and `link` create a missing token the same way. The new token is written completely to a temporary file, then fsynced, then published with `os.Link` to `token`, which fails if `token` already exists. If it exists, the temporary file is dropped and the existing token is read. So two processes starting at once end up with the same token, and no reader sees a partial token. After publishing or rotating, the data directory is fsynced.
+- **Rotation** writes a new token to a temporary file, fsyncs it, and renames it over `token`.
 - `gmark link` prints one enable link per configured origin:
   `<origin>/#gmark=<token>`
   The owner opens the link for the site they want to mark, or copies only the fragment `#gmark=<token>` onto any page of that site.
@@ -168,11 +168,11 @@ gmark help
 
 ### 5.2 Enabling in the overlay
 
-When the overlay loads:
+When the overlay loads, and again whenever a `hashchange` event fires (opening the enable link in a tab that already shows the same page changes only the fragment and does not reload the script):
 1. If `location.hash` starts with `#gmark=`, save the value after `=` in `localStorage` under key `gmark.token`, then remove the fragment with `history.replaceState`, keeping the path and query.
 2. If a token is stored, the overlay turns on and loads saved marks (§6.3). Otherwise it does nothing and adds nothing to the page.
 3. The overlay finds the gmark server from the address it was loaded from: it reads `document.currentScript.src` while the script first runs, and uses that URL's origin as the server base URL. The script is served unchanged.
-4. The overlay waits for `DOMContentLoaded` before adding its host element, because the script may run in `<head>` before `<body>` exists.
+4. The overlay adds its host element once the document is parsed: immediately if `document.readyState` is not `loading`, otherwise on `DOMContentLoaded`. This also works when the script is `async` or injected after parsing.
 5. If the server later rejects the token (§6.4, status 401), the overlay deletes the stored token only if it is still the same value that was rejected (another tab may have saved a new token after rotation), removes its own elements, and shows nothing more.
 
 `localStorage` is per site origin, so enabling one site does not enable another.
@@ -190,7 +190,7 @@ Every request to `/marks` sends the header `X-Gmark-Token: <token>`. The token i
 ### 5.5 Token check
 
 - Compare with `crypto/subtle.ConstantTimeCompare`.
-- If the token file is missing or unreadable during a request, the request is rejected with `401` (fail closed), and the error is logged without any token value.
+- If the token file is missing, unreadable, empty, or not a 43-character base64url value during a request, the request is rejected with `401` (fail closed), and the error is logged without any token value.
 - Never log the token, and never write it to mark files.
 
 ## 6. HTTP Endpoints
@@ -297,16 +297,16 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 
 ### 7.6 Elements inside a box
 
-- Consider visible elements in the document, excluding `html`, `body`, and the overlay host.
+- Consider visible elements in the document (visible means the element has a client rectangle with non-zero width and height, and its computed `visibility` is not `hidden`), excluding `html`, `body`, and the overlay host.
 - An element is inside if its border rectangle intersects the drawn box.
 - Drop an element if one of its descendants is also inside, so the list holds the innermost elements rather than their containers.
 - Keep document order, at most 20.
 
 ### 7.7 Saving and feedback
 
-- The overlay sends `POST /marks` and enters **saving**: the capture layer stays, so the page does not react, and new gestures and the corner button are ignored until the request ends.
+- The overlay sends `POST /marks` with a 10 second timeout (`AbortController`) and enters **saving**: the capture layer stays, so the page does not react, and new gestures and the corner button are ignored until the request ends.
 - On success, it draws the new numbered mark, returns to idle, and shows the corner button.
-- On network error or other failure, it shows a short message near the corner button ("mark not saved") and returns to idle. Nothing is retried automatically.
+- On timeout, network error, or other failure, it shows a short message near the corner button ("mark not saved") and returns to idle. Nothing is retried automatically.
 
 ### 7.8 Numbered marks
 
@@ -328,7 +328,8 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 - Temporary files left by a crash are ignored by readers and never deleted automatically. The next write to the same temporary path replaces it, under the lock.
 - **Delete**: under the lock, first make sure `.highest` is at least the number of the mark being deleted (write it if needed, as in create order), then remove the file. This keeps the high-water mark even if `.highest` was missing. If `.highest` exists but is malformed, delete fails with an error, like create. After removal, the `marks/` directory is fsynced before deletion is confirmed. Deleting a missing mark returns "not found".
 - Every rename is followed by an `fsync` of the directory that holds the file, so the order also survives power loss.
-- Readers only treat files whose names match `M-<n>.json` as marks; `.highest` and temporary files are ignored.
+- Readers only treat files whose names match `M-<n>.json` as marks; `.highest` and temporary files are ignored. The next-number scan uses the number in the file name, not the contents.
+- If an `M-<n>.json` file cannot be parsed (for example after a hand edit), list and get report an error naming that file instead of silently skipping it, so the owner can see and fix it.
 - The HTTP server and `gmark mcp` are separate processes that share the same files, so the file lock is what serializes them.
 - One data path: HTTP handlers and MCP tools call the same `internal/marks` functions.
 
@@ -375,7 +376,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 
 Use Playwright (Apache-2.0) as a development-only test tool, run with Node. It is not a dependency of gmark itself and is not shipped. It drives Chromium with touch emulation and desktop mouse. Touch drags are sent with the Chrome DevTools Protocol command `Input.dispatchTouchEvent`, because Playwright's touchscreen helper only taps. Playwright and its browser are test tools only and are installed separately.
 
-- Enable link: opening `<origin>/#gmark=<token>` stores the token and removes the fragment; without a token nothing is drawn.
+- Enable link: opening `<origin>/#gmark=<token>` stores the token and removes the fragment; without a token nothing is drawn. Adding the fragment to an already open tab enables it too (`hashchange`). A script loaded `async` still mounts.
 - Tap/click selects an element; drag draws a box; both on touch emulation and mouse.
 - A touch drag that starts inside a nested scroll container draws a box and does not scroll.
 - While armed, taps do not reach the page; after cancel, the page works normally again.
@@ -392,4 +393,4 @@ Use Playwright (Apache-2.0) as a development-only test tool, run with Node. It i
 
 ### 12.4 Standard checks
 
-- `go vet ./...` and `gofmt -l .` (empty).
+- `go test ./...`, `go vet ./...`, and `gofmt -l .` (empty).
