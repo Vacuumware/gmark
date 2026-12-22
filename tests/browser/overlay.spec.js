@@ -319,7 +319,12 @@ test.describe("mouse", () => {
     expect((await outline.boundingBox()).y).toBe(40);
 
     // Selector reassigned: the outline moves to the element that now matches.
-    await page.evaluate(() => document.querySelector(".plain.two").setAttribute("id", "target"));
+    // The inline top overrides the page's #target rule, which would otherwise put it back at 40.
+    await page.evaluate(() => {
+      const el = document.querySelector(".plain.two");
+      el.style.top = "180px";
+      el.setAttribute("id", "target");
+    });
     await expect.poll(async () => (await outline.boundingBox()).y).toBe(180);
   });
 
