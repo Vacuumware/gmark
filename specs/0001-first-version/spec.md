@@ -74,7 +74,7 @@ Default: `$XDG_DATA_HOME/gmark`, else `~/.local/share/gmark/`. `--data <dir>` ov
 - `origins`: required, at least one. Exact origins of reviewed sites, each `scheme://host[:port]`, no path, no trailing slash. Enable links are printed for these origins (§5.1).
 - `notify`: optional. `command` is an argument list; the first item is the program. `timeout` is a Go duration, default `10s`.
 - Unknown fields are an error. Missing or invalid config stops `gmark serve` with a plain error message.
-- Config is read once at start. Changing it requires a restart, except the token (§5.4).
+- Config is read once at start. Changing it requires a restart. The token lives in its own file and is re-read on every request (§5.4).
 
 ### 3.3 Mark file: `marks/M-<n>.json`
 
@@ -121,7 +121,7 @@ Field rules:
 - `id`: `M-` plus `number`. Numbers start at 1 and are never reused, even after deletion.
 - `kind`: `element` or `box`.
 - `created_at`: set by the server, UTC, RFC 3339.
-- `url`: the page URL without the gmark fragment (§5.2).
+- `url`: the page URL without its fragment: `location.origin + location.pathname + location.search`. Fragments never identify a page for marks, so a mark saved on `/pricing#faq` is shown on `/pricing`. The overlay uses the same rule when saving and when listing.
 - All rectangles are in CSS pixels relative to the document (page) origin, so they stay valid after scrolling. `scroll_x`/`scroll_y` record where the page was scrolled.
 - `text`: the element's visible text, whitespace collapsed, at most 200 characters.
 - `html`: the element's `outerHTML`, at most 2000 characters; `html_truncated` says whether it was cut.
@@ -141,13 +141,14 @@ Selectors are hints for agents, not guaranteed stable identifiers.
 ## 4. Command Line
 
 ```text
-gmark serve [--data <dir>]          run the server; prints enable links
+gmark serve [--data <dir>]          run the server
+gmark link [--data <dir>]           print the enable links
 gmark mcp [--data <dir>]            run the MCP server on stdio
 gmark token rotate [--data <dir>]   replace the token with a new one
 gmark help
 ```
 
-- `serve` creates the data directory and `marks/` if missing. If `token` is missing, it creates one (§5.1).
+- `serve` creates the data directory and `marks/` if missing. If `token` is missing, it creates one (§5.1) and prints the enable links once, because a new owner needs them. On later starts it prints only the listen address and tells the owner to run `gmark link`. This keeps the token out of service logs (AGENTS.md: never log the token).
 - Exit code 0 on success, 1 on error, 2 on usage error. Errors go to stderr in plain English.
 
 ## 5. Token and Enable Link
@@ -156,7 +157,7 @@ gmark help
 
 - 32 random bytes from `crypto/rand`, encoded as unpadded base64url (43 characters).
 - Stored in `<data>/token` with mode 0600.
-- On start, `gmark serve` prints one enable link per configured origin:
+- `gmark link` prints one enable link per configured origin:
   `<origin>/#gmark=<token>`
   The owner opens the link for the site they want to mark, or copies only the fragment `#gmark=<token>` onto any page of that site.
 - The token is in the URL **fragment**. Browsers never send fragments to any server, so the token does not reach the reviewed site's server or its logs.
@@ -164,9 +165,11 @@ gmark help
 ### 5.2 Enabling in the overlay
 
 When the overlay loads:
-1. If `location.hash` is `#gmark=<value>`, save `<value>` in `localStorage` under key `gmark.token`, then remove the fragment with `history.replaceState`, keeping any other part of the URL. If the page had another fragment, only a gmark fragment is removed; other fragments are left alone. (A URL cannot hold two fragments, so this only matters for the stored URL.)
+1. If `location.hash` starts with `#gmark=`, save the value after `=` in `localStorage` under key `gmark.token`, then remove the fragment with `history.replaceState`, keeping the path and query.
 2. If a token is stored, the overlay turns on and loads saved marks (§6.3). Otherwise it does nothing and adds nothing to the page.
-3. If the server later rejects the token (§6.4, status 401), the overlay deletes the stored token, removes its own elements, and shows nothing more.
+3. The overlay finds the gmark server from the address it was loaded from: it reads `document.currentScript.src` while the script first runs, and uses that URL's origin as the server base URL. The script is served unchanged.
+4. The overlay waits for `DOMContentLoaded` before adding its host element, because the script may run in `<head>` before `<body>` exists.
+5. If the server later rejects the token (§6.4, status 401), the overlay deletes the stored token, removes its own elements, and shows nothing more.
 
 `localStorage` is per site origin, so enabling one site does not enable another.
 
@@ -176,7 +179,7 @@ Every request to `/marks` sends the header `X-Gmark-Token: <token>`. The token i
 
 ### 5.4 Rotation
 
-- `gmark token rotate` writes a new token to a temporary file and renames it over `token` (atomic). It prints the new enable links.
+- `gmark token rotate` writes a new token to a temporary file and renames it over `token` (atomic). It prints the new enable links, the same as `gmark link`.
 - The running server reads the token file on every request that needs the token, so rotation takes effect immediately without a restart.
 - After rotation the old token gets 401, and browsers that stored it turn the overlay off (§5.2).
 
@@ -204,8 +207,14 @@ No other endpoints. Unknown paths return 404.
 ### 6.2 `POST /marks`
 
 - Body: JSON with the fields the overlay knows: `kind`, `url`, `title`, `element` or `box`, `viewport`, `screen`, `user_agent`, optional `client_hints`. Maximum body size 64 KiB.
-- The server rejects unknown fields, a missing or invalid `kind`, `element` on a box mark, `box` on an element mark, and missing `url`.
-- The server sets `schema_version`, `id`, `number`, and `created_at`.
+- Unknown fields anywhere in the body are rejected.
+- Required for every mark: `kind` (`element` or `box`), `url` (an absolute `http` or `https` URL without a fragment), `viewport` (`width`, `height`, `device_pixel_ratio`, `scroll_x`, `scroll_y`), `screen` (`width`, `height`), and `user_agent`. `title` is optional.
+- Element mark: `element` is required, with `selector`, `tag`, `text`, `html`, `html_truncated`, and `rect`. `box` must be absent.
+- Box mark: `box` is required, with `rect`, `elements` (may be empty; each item needs `selector`, `tag`, `text`, `rect`), and `elements_truncated`. `element` must be absent.
+- Rectangles need numeric `x`, `y`, `width`, and `height`, with `width` and `height` zero or more. Sizes (viewport, screen) must be greater than zero.
+- Length limits from §3.3 (`text` 200, `html` 2000, `box.elements` 20) are enforced; longer values are rejected.
+- If any string in the decoded body contains the current token, the request is rejected, so the token can never be stored in a mark.
+- The server sets `schema_version`, `id`, `number`, and `created_at`. A body that includes any of these is rejected as an unknown field.
 - Success: `201` with the saved mark as JSON.
 - Errors: `400` invalid body, `401` missing or wrong token, `403` origin not allowed, `413` body too large. Error body: `{"error": "<message>"}`.
 
@@ -235,9 +244,10 @@ If the reviewed site is served over HTTPS, the browser blocks loading `http://` 
 
 ### 7.1 Isolation
 
-- The overlay adds one host element to `<body>` and attaches an open shadow root. All overlay UI (corner button, marks, drag rectangle) lives inside it, with its own CSS, so page styles do not affect it and it does not style the page.
+- The overlay adds one host element to `<body>` and attaches an open shadow root. All overlay UI (capture layer, corner button, marks, drag rectangle) lives inside it, with its own CSS, so page styles do not affect it and it does not style the page.
 - The host element is `position: fixed; inset: 0; pointer-events: none;` with a very high `z-index`, so it covers the viewport without blocking anything.
-- The overlay does not change the page's own elements, and does not listen to events except as described below.
+- Text from the server or the page (numbers, messages) is written with `textContent`, never `innerHTML`.
+- The overlay never changes the page's own elements, styles, or event handling.
 
 ### 7.2 States
 
@@ -245,7 +255,7 @@ If the reviewed site is served over HTTPS, the browser blocks loading `http://` 
  off ──(enable link opened, token stored)──► idle
  idle ──(tap corner button)──► armed
  armed ──(tap corner button, or Escape)──► idle      cancel, no mark
- armed ──(tap/click element, or drag box)──► saving ──► idle
+ armed ──(tap/click element, or drag box)──► saving ──(saved, or failed)──► idle
  any ──(server returns 401)──► off
 ```
 
@@ -259,23 +269,25 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 ### 7.3 Input handling
 
 - Pointer events (`pointerdown`, `pointermove`, `pointerup`, `pointercancel`) cover touch, mouse, and pen.
-- In **armed** state, the overlay listens on `window` in the capture phase, so the page does not receive the selection tap or drag. It calls `preventDefault` and `stopPropagation` on those events, and on the `click` that follows, so links and buttons on the page are not activated.
-- To stop touch scrolling and mouse text selection while armed, the overlay sets `touch-action: none` and `user-select: none` on `document.documentElement` while armed and restores the previous inline values when leaving armed. This is the only page style the overlay touches, and only while armed.
-- The corner button handles its own pointer events (`pointer-events: auto` on the button only).
+- **Capture layer**: while armed or saving, the shadow root shows one transparent layer covering the viewport, with `pointer-events: auto`, `touch-action: none`, and `user-select: none`. Because the layer is the touch target, the browser does not scroll the page or any nested scroll container, and the page receives no pointer, mouse, touch, or click events. In idle state the layer is not shown, so the page works normally. No page style is changed.
+- The layer listens to pointer events on itself and calls `setPointerCapture` on `pointerdown`, so the drag continues even if the pointer leaves the viewport.
+- To find what is under a point, the overlay hides the capture layer for that one call, uses `document.elementsFromPoint(x, y)`, and shows the layer again.
+- The corner button sits above the capture layer and handles its own pointer events (`pointer-events: auto`).
 - Multi-touch: only the first pointer is tracked; other pointers are ignored until it ends.
 - `pointercancel` (for example the browser takes over the gesture) cancels the gesture and stays armed.
 
 ### 7.4 Tap or drag
 
-- On `pointerdown` in armed state, record the start point.
+- On `pointerdown` on the capture layer in armed state, record the start point.
 - If the pointer moves less than 10 CSS pixels from the start before `pointerup`, it is a **tap/click**: select the element at the start point.
 - If it moves 10 CSS pixels or more, it is a **drag**: the box is the rectangle between the start point and the release point. While dragging, draw the rectangle outline.
 - A drag that ends with a box smaller than 10 by 10 CSS pixels is treated as a tap at the start point.
 
 ### 7.5 Element under a point
 
-- Use `document.elementsFromPoint(x, y)` and take the first element that is not the overlay host.
-- If the element is inside a shadow root of the page, or inside an iframe, no mark is made; the overlay shows a short "not supported here" message near the point for 2 seconds and stays armed. (Out of scope in `intent.md`.)
+- Use `document.elementsFromPoint(x, y)` (§7.3) and take the first element that is not the overlay host.
+- If that element is an `iframe` or `frame`, no mark is made; the overlay shows a short "not supported here" message near the point for 2 seconds and stays armed. Marks inside iframes are out of scope in `intent.md`.
+- An element that hosts a shadow root of the page is marked as itself. The page's internal shadow elements are not separately selectable.
 
 ### 7.6 Elements inside a box
 
@@ -286,7 +298,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 
 ### 7.7 Saving and feedback
 
-- The overlay sends `POST /marks`. While waiting, it stays armed but ignores new gestures.
+- The overlay sends `POST /marks` and enters **saving**: the capture layer stays, so the page does not react, and new gestures and the corner button are ignored until the request ends.
 - On success, it draws the new numbered mark, returns to idle, and shows the corner button.
 - On network error or other failure, it shows a short message near the corner button ("mark not saved") and returns to idle. Nothing is retried automatically.
 
@@ -297,15 +309,16 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
   - Box mark: an outline of the stored rectangle, plus a number badge at its top-left corner.
 - The number shown is `number`.
 - Marks use `pointer-events: none`, so they never block taps, clicks, scrolling, or drawing.
-- Marks are repositioned on scroll, resize, and layout changes (`ResizeObserver` on `document.documentElement`), using `requestAnimationFrame` to avoid repeated work.
+- Element marks follow their element: on scroll and resize, and about four times per second while the overlay is on, it reads each marked element's current position and moves the outline if it changed. This catches layout changes that move an element without scrolling or resizing, such as an expanding section. The check only reads positions and changes nothing on the page.
 - On load, and after saving, the overlay shows marks for the current URL from `GET /marks?url=...`. Marks deleted through MCP disappear on the next page load.
 - Client-side route changes without a page load are not tracked in this version; marks for the new URL appear after reload.
 
 ## 8. Storage, IDs, and Concurrency
 
-- All writes and deletes of marks take an exclusive `flock` on `marks.lock`. Reads do not need the lock because files are replaced atomically.
-- **Next number**: under the lock, `max(highest number among files in marks/, number stored in marks/.highest) + 1`. `marks/.highest` holds a single integer and is updated on every create, so numbers of deleted marks are never reused. If `.highest` is missing, only the files count.
-- **Write**: write to `marks/.M-<n>.json.tmp`, `fsync`, then rename to `marks/M-<n>.json`. Temporary files left by a crash are ignored by readers and removed at the next `gmark serve` start; this cleanup is logged.
+- All writes and deletes of marks take an exclusive `flock` on `marks.lock`. Each operation opens the lock file itself, so concurrent goroutines in one process are serialized too. Reads do not need the lock because files are replaced atomically.
+- **Next number**: under the lock, `max(highest number among files in marks/, number stored in marks/.highest) + 1`. `marks/.highest` holds a single integer. If it is missing, only the files count. If it exists but is not a single positive integer, creating a mark fails with an error; nothing is guessed.
+- **Create order**: first write the new number to `.highest` (temporary file, `fsync`, rename), then write the mark file (`marks/.M-<n>.json.tmp`, `fsync`, rename to `marks/M-<n>.json`). If the process crashes between the two, that number is skipped. A gap is fine; reuse is not.
+- Temporary files left by a crash are ignored by readers and never deleted automatically. The next write to the same temporary path replaces it, under the lock.
 - **Delete**: remove the file. Deleting a missing mark returns "not found".
 - The HTTP server and `gmark mcp` are separate processes that share the same files, so the file lock is what serializes them.
 - One data path: HTTP handlers and MCP tools call the same `internal/marks` functions.
@@ -320,13 +333,14 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 
 ## 10. MCP Tools
 
-- Transport: stdio, newline-delimited JSON-RPC 2.0, as defined by the MCP specification. The agent starts `gmark mcp` as a local process, so no token is needed; access is limited by the operating system user.
+- Transport: stdio, newline-delimited JSON-RPC 2.0, as defined by the MCP specification. `initialize` returns protocol version `2025-06-18`, or the client's requested version if the server supports it. The agent starts `gmark mcp` as a local process, so no token is needed; access is limited by the operating system user.
 - Implements `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`.
 - Tools:
   - `list_marks`: optional `url` filter. Returns all marks, or those for that URL, ordered by number.
   - `get_mark`: `id`. Returns the full mark, or an error if not found.
-  - `delete_mark`: `id`. Deletes the mark file and confirms, or returns an error if not found.
-- Tool results are the mark JSON as text content.
+  - `delete_mark`: `id`. Deletes the mark file and confirms, or reports not found.
+- Each tool's `inputSchema` is a JSON Schema object: `list_marks` takes optional string `url`; `get_mark` and `delete_mark` require string `id` matching `^M-[0-9]+$`.
+- Tool results are the mark JSON as text content. A missing mark, or an invalid `id`, is a tool result with `isError: true` and a plain message, not a JSON-RPC error. Unknown methods return JSON-RPC error `-32601`.
 
 ## 11. Open Judgment Calls
 
@@ -339,19 +353,22 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 - Config: valid config loads; unknown fields, missing `listen`, empty or malformed `origins` fail.
 - Token: created on first start with mode 0600; constant-time check accepts the right token and rejects wrong, missing, and old tokens after rotation; rotation is atomic.
 - Origin checks: listed origin allowed; unlisted or missing origin gets 403 without CORS headers; preflight returns the right CORS headers.
-- `POST /marks`: valid element and box marks are saved with server-set fields; unknown fields, wrong kind, oversized body rejected; token never appears in the saved file.
+- `POST /marks`: valid element and box marks are saved with server-set fields; unknown fields, wrong kind, missing `element` or `box`, missing nested fields, invalid rectangles, over-long text, and oversized body are rejected; a body containing the token in any string is rejected.
 - `GET /marks`: filters by exact URL, ordered by number; 401 without token.
-- Store: IDs increase and are never reused after delete; concurrent creates from several goroutines and a second process get distinct numbers; leftover temp files are ignored.
+- Store: IDs increase and are never reused after delete; concurrent creates from several goroutines and a second process get distinct numbers; leftover temp files are ignored and not deleted; a crash simulated between writing `.highest` and the mark file leaves a gap, and after deleting the previous mark the next number is not reused; a malformed `.highest` makes create fail.
 - Notify: runs once per new mark with the ID argument and environment variables; not run through a shell; timeout kills it; failure does not affect the mark.
 - MCP: initialize, list tools, `list_marks`, `get_mark`, `delete_mark`, not-found errors.
 - `GET /gmark.js` returns the embedded overlay.
 
 ### 12.2 Overlay browser tests
 
-Use Playwright (MIT) as a development-only test tool, run with Node. It is not a dependency of gmark itself and is not shipped. It drives Chromium with touch emulation and desktop mouse.
+Use Playwright (Apache-2.0) as a development-only test tool, run with Node. It is not a dependency of gmark itself and is not shipped. It drives Chromium with touch emulation and desktop mouse. Touch drags are sent with the Chrome DevTools Protocol command `Input.dispatchTouchEvent`, because Playwright's touchscreen helper only taps. Playwright and its browser are test tools only and are installed separately.
 
 - Enable link: opening `<origin>/#gmark=<token>` stores the token and removes the fragment; without a token nothing is drawn.
 - Tap/click selects an element; drag draws a box; both on touch emulation and mouse.
+- A touch drag that starts inside a nested scroll container draws a box and does not scroll.
+- While armed, taps do not reach the page; after cancel, the page works normally again.
+- Tapping an iframe while armed shows "not supported here" and saves nothing.
 - The corner button is hidden while the pointer is down; tapping it while armed cancels.
 - Numbered marks are drawn and do not block clicks or taps on the page beneath them.
 - Requests carry `X-Gmark-Token` and never put the token in a URL.
