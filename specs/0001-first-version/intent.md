@@ -19,7 +19,7 @@ The loop:
 1. **Overlay**: one plain JavaScript file, no build step, no dependencies. One small corner button. Tap or click selects an element; drag draws a box. Works with touch and mouse. The button hides while selecting or drawing. On load, the overlay shows the page's saved marks as numbered marks on the spot. Numbered marks never block taps, clicks, scrolling, or drawing. No text input on the page.
 2. **Mark record**: each mark gets an ID and records enough context for an agent to find the place: page URL, element selector and HTML snippet, or box position and the elements inside it, viewport and screen size, browser and device information, and time.
 3. **Server**: one small Go program that serves the overlay and stores each mark as a plain JSON file.
-4. **Access**: the server prints an enable link containing a secret token. The overlay keeps the token, removes it from the address bar, and sends it in a request header. Only listed site origins are accepted. The token can be rotated.
+4. **Access**: `gmark link` prints an enable link containing a secret token (not the server on every start, so the token stays out of service logs). The overlay keeps the token, removes it from the address bar, and sends it in a request header. Only listed site origins are accepted. The token can be rotated.
 5. **Notify hook**: an optional command runs when a new mark is saved.
 6. **MCP**: small MCP tools in the same Go program let an agent list marks, get one mark, and delete one mark.
 

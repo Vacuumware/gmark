@@ -124,8 +124,8 @@ Field rules:
 - `created_at`: set by the server, UTC, RFC 3339.
 - `url`: the page URL without its fragment: `location.origin + location.pathname + location.search`. Fragments never identify a page for marks, so a mark saved on `/pricing#faq` is shown on `/pricing`. The overlay uses the same rule when saving and when listing.
 - All rectangles are in CSS pixels relative to the document (page) origin, so they stay valid after scrolling. `scroll_x`/`scroll_y` record where the page was scrolled.
-- `text`: the element's visible text, whitespace collapsed, at most 200 characters.
-- `html`: the element's `outerHTML`, at most 2000 characters; `html_truncated` says whether it was cut.
+- `text`: the element's visible text, whitespace collapsed, at most 200 Unicode code points.
+- `html`: the element's `outerHTML`, at most 2000 Unicode code points; `html_truncated` says whether it was cut.
 - `box.elements`: elements inside the box (§7.6), at most 20, in document order; `elements_truncated` says whether more were found.
 - `client_hints`: from `navigator.userAgentData` when the browser offers it; otherwise omitted.
 - The token is never stored in a mark.
@@ -159,6 +159,8 @@ gmark help
 
 - 32 random bytes from `crypto/rand`, encoded as unpadded base64url (43 characters).
 - Stored in `<data>/token` with mode 0600.
+- **First creation**: `serve` and `link` create a missing token the same way. The new token is written completely to a temporary file, then published with `os.Link` to `token`, which fails if `token` already exists. If it exists, the temporary file is dropped and the existing token is read. So two processes starting at once end up with the same token, and no reader sees a partial token.
+- **Rotation** writes a new token to a temporary file and renames it over `token`.
 - `gmark link` prints one enable link per configured origin:
   `<origin>/#gmark=<token>`
   The owner opens the link for the site they want to mark, or copies only the fragment `#gmark=<token>` onto any page of that site.
@@ -188,6 +190,7 @@ Every request to `/marks` sends the header `X-Gmark-Token: <token>`. The token i
 ### 5.5 Token check
 
 - Compare with `crypto/subtle.ConstantTimeCompare`.
+- If the token file is missing or unreadable during a request, the request is rejected with `401` (fail closed), and the error is logged without any token value.
 - Never log the token, and never write it to mark files.
 
 ## 6. HTTP Endpoints
@@ -246,9 +249,9 @@ If the reviewed site is served over HTTPS, the browser blocks loading `http://` 
 
 ### 7.1 Isolation
 
-- The overlay adds one host element to `<body>` and attaches an open shadow root. All overlay UI (capture layer, corner button, marks, drag rectangle) lives inside it, with its own CSS, so page styles do not affect it and it does not style the page.
+- The overlay adds one host element as the last child of `<html>` (not `<body>`) and attaches an open shadow root. Mounting under `<html>` leaves `<body>`'s children unchanged, so page rules such as `body > main:last-child` keep matching. The host sets all its own styles inline with `!important` (fixed position, no margin, padding, or border), so page CSS cannot restyle it. All overlay UI (capture layer, corner button, marks, drag rectangle) lives inside it, with its own CSS, so page styles do not affect it and it does not style the page.
 - The host element is `position: fixed; inset: 0; pointer-events: none;` with a very high `z-index`, so it covers the viewport without blocking anything.
-- Known limits: content in the browser's top layer (a modal `<dialog>`, a popover, fullscreen) is drawn above any `z-index`, and a modal dialog makes the rest of the page inert, so the overlay cannot be used while such UI is open. Page elements with `pointer-events: none` cannot be selected by tap; they can still be inside a drawn box.
+- Known limits: a page rule that requires `body` to be the last child of `<html>` (such as `body:last-child`) stops matching while the overlay is on. Content in the browser's top layer (a modal `<dialog>`, a popover, fullscreen) is drawn above any `z-index`, and a modal dialog makes the rest of the page inert, so the overlay cannot be used while such UI is open. Page elements with `pointer-events: none` cannot be selected by tap; they can still be inside a drawn box.
 - Text from the server or the page (numbers, messages) is written with `textContent`, never `innerHTML`.
 - The overlay never changes the page's own elements, styles, or event handling.
 
@@ -323,7 +326,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 - **Next number**: under the lock, `max(highest number among files in marks/, number stored in marks/.highest) + 1`. `marks/.highest` holds a single integer. If it is missing, only the files count. If it exists but is not a single positive integer, creating a mark fails with an error; nothing is guessed.
 - **Create order**: first write the new number to `.highest` (temporary file, `fsync`, rename), then write the mark file (`marks/.M-<n>.json.tmp`, `fsync`, rename to `marks/M-<n>.json`). If the process crashes between the two, that number is skipped. A gap is fine; reuse is not.
 - Temporary files left by a crash are ignored by readers and never deleted automatically. The next write to the same temporary path replaces it, under the lock.
-- **Delete**: under the lock, first make sure `.highest` is at least the number of the mark being deleted (write it if needed, as in create order), then remove the file. This keeps the high-water mark even if `.highest` was missing. Deleting a missing mark returns "not found".
+- **Delete**: under the lock, first make sure `.highest` is at least the number of the mark being deleted (write it if needed, as in create order), then remove the file. This keeps the high-water mark even if `.highest` was missing. If `.highest` exists but is malformed, delete fails with an error, like create. After removal, the `marks/` directory is fsynced before deletion is confirmed. Deleting a missing mark returns "not found".
 - Every rename is followed by an `fsync` of the directory that holds the file, so the order also survives power loss.
 - Readers only treat files whose names match `M-<n>.json` as marks; `.highest` and temporary files are ignored.
 - The HTTP server and `gmark mcp` are separate processes that share the same files, so the file lock is what serializes them.
