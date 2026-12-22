@@ -23,7 +23,7 @@ Build plan for `specs/0001-first-version/spec.md`. Read `VISION.md`, `AGENTS.md`
 - **Goal**: create, read, list, and delete marks as JSON files, safely.
 - **Package**: `internal/marks`.
 - **Spec**: §3.3, §6.2 validation rules, §8.
-- **Work**: mark types and validation (required fields, limits in code points, rectangles, token-in-body rejection); ID allocation with `.highest`; per-operation `flock`; atomic writes with fsync; delete rules; malformed-file reporting.
+- **Work**: mark types and validation (required fields, limits in code points, rectangles); ID allocation with `.highest`; per-operation `flock`; atomic writes with fsync; delete rules; malformed-file reporting.
 - **Tests**: §12.1 store and validation cases, including concurrency across goroutines and a second process, crash between `.highest` and the mark file, delete when `.highest` is missing, delete of a missing mark, malformed `.highest`, non-ASCII text at the limit.
 
 ## Milestone 3 — HTTP server
@@ -31,7 +31,7 @@ Build plan for `specs/0001-first-version/spec.md`. Read `VISION.md`, `AGENTS.md`
 - **Goal**: serve the overlay and accept marks over HTTP with token and origin checks.
 - **Packages**: `internal/httpapi`, embedded `overlay/gmark.js` (a stub file for now).
 - **Spec**: §5.3, §5.5, §6.
-- **Work**: `GET /gmark.js`, `POST /marks`, `GET /marks?url=`, preflight, check order, CORS headers, 404 and 405, token read per request.
+- **Work**: `serve` starts listening and hands requests to the HTTP handler. Reject bodies that contain the current token, next to the per-request token read. The overlay is embedded by a small Go file in `overlay/` (Go `embed` cannot reach outside its own directory), which exposes the bytes to `internal/httpapi`. `GET /gmark.js`, `POST /marks`, `GET /marks?url=`, preflight, check order, CORS headers, 404 and 405, token read per request.
 - **Tests**: §12.1 origin, token, POST, GET, and script cases; rotation takes effect without restart; missing or malformed token file gives 401.
 
 ## Milestone 4 — Notify hook
@@ -39,16 +39,16 @@ Build plan for `specs/0001-first-version/spec.md`. Read `VISION.md`, `AGENTS.md`
 - **Goal**: run the configured command when a new mark is saved.
 - **Package**: `internal/notify`.
 - **Spec**: §9.
-- **Work**: run without a shell, ID as last argument and environment variables, background, timeout killing the process group, failure logging.
+- **Work**: call notify from the HTTP handler after a new mark is saved (only new HTTP-created marks trigger it). Run without a shell, ID as last argument and environment variables, background, timeout killing the process group, failure logging.
 - **Tests**: §12.1 notify cases.
 
 ## Milestone 5 — Overlay
 
 - **Goal**: the full overlay on touch and mouse.
 - **File**: `overlay/gmark.js`.
-- **Spec**: §3.4, §5.2, §7.
+- **Spec**: §3.3, §3.4, §5.2, §5.3, §7.
 - **Work**: enable fragment on load and `hashchange`; server base URL from `document.currentScript.src`; shadow-root host under `<html>`; corner button and states; capture layer; tap versus drag; selectors; box contents; saving with timeout and feedback; numbered marks and repositioning; 401 handling.
-- **Tests**: §12.2 browser tests with Playwright in Chromium, touch emulation (CDP touch drags) and mouse. Playwright and Chromium must be installed on the test machine first; they are not installed on the droplet today.
+- **Tests**: §12.2 browser tests with Playwright in Chromium, touch emulation (CDP touch drags) and mouse. Playwright and Chromium must be installed on the test machine first; they are not installed on the droplet today. Installing them changes the machine, so it needs HC's approval first. The browser-test harness lives in a test-only directory (`tests/browser/`, with its own `package.json`), separate from the shipped overlay.
 - **Exit**: browser tests green; marks saved as specified files.
 
 ## Milestone 6 — MCP and end-to-end
@@ -56,7 +56,7 @@ Build plan for `specs/0001-first-version/spec.md`. Read `VISION.md`, `AGENTS.md`
 - **Goal**: agents can list, get, and delete marks; the whole loop works.
 - **Package**: `internal/mcp`, `gmark mcp`.
 - **Spec**: §10, §12.
-- **Work**: stdio JSON-RPC, `initialize`, `tools/list`, `tools/call`, the three tools through `internal/marks`.
+- **Work**: stdio JSON-RPC, `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, the three tools through `internal/marks`.
 - **Tests**: §12.1 MCP cases; an end-to-end run: enable, mark, notify fires, MCP lists and deletes, reload hides the deleted mark.
 - **Manual**: §12.3 on HC's Android phone over Tailscale.
 - **Docs**: a short README with setup, config, enable link, and MCP client setup.
