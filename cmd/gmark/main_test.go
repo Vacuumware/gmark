@@ -145,6 +145,85 @@ func TestServeStartupNeverPrintsToken(t *testing.T) {
 	}
 }
 
+// setRequireToken adds "require_token": value to the config in dir.
+func setRequireToken(t *testing.T, dir, value string) {
+	t.Helper()
+	path := filepath.Join(dir, "config.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := strings.Replace(string(data), "{", `{"require_token": `+value+`,`, 1)
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServeWithoutRequiredToken(t *testing.T) {
+	dir := newDataDir(t)
+	setRequireToken(t, dir, "false")
+	addr := listenAddr(t, dir)
+	stubServe(t, func(ln net.Listener, h http.Handler) error {
+		if ln.Addr().String() != addr {
+			t.Errorf("listening on %s, want %s", ln.Addr(), addr)
+		}
+		go http.Serve(ln, h)
+		base := "http://" + addr
+
+		resp, err := http.Get(base + "/gmark.js")
+		if err != nil {
+			t.Fatal(err)
+		}
+		script, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !bytes.Equal(script, overlay.ScriptFor(false)) || !bytes.Contains(script, []byte("var REQUIRE_TOKEN = false;")) {
+			t.Error("GET /gmark.js should serve the script with REQUIRE_TOKEN = false")
+		}
+
+		for o, want := range map[string]int{"http://localhost:3000": http.StatusOK, "http://evil.example": http.StatusForbidden, "": http.StatusForbidden} {
+			req, _ := http.NewRequest(http.MethodGet, base+"/marks?url=http%3A%2F%2Flocalhost%3A3000%2F", nil)
+			if o != "" {
+				req.Header.Set("Origin", o)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != want {
+				t.Errorf("GET /marks from origin %q without token: status %d, want %d", o, resp.StatusCode, want)
+			}
+		}
+		return nil
+	})
+
+	code, out, errOut := runCmd("serve", "--data", dir)
+	if code != 0 {
+		t.Fatalf("exit %d, stderr: %s", code, errOut)
+	}
+	if !strings.Contains(out, "require_token is false") || strings.Contains(out, "gmark link") {
+		t.Fatalf("serve output should say no token is needed:\n%s", out)
+	}
+	tok, err := config.ReadToken(dir)
+	if err != nil {
+		t.Fatalf("serve did not create a valid token: %v", err)
+	}
+	if strings.Contains(out, tok) || strings.Contains(errOut, tok) {
+		t.Fatal("serve printed the token")
+	}
+}
+
+func TestServeRejectsNonBooleanRequireToken(t *testing.T) {
+	for _, v := range []string{`"false"`, `null`, `0`} {
+		dir := newDataDir(t)
+		setRequireToken(t, dir, v)
+		code, out, errOut := runCmd("serve", "--data", dir)
+		if code != 1 || out != "" || !strings.Contains(errOut, "require_token") {
+			t.Errorf("require_token %s: exit %d, stdout %q, stderr %q", v, code, out, errOut)
+		}
+	}
+}
+
 func TestServeLogsTokenFileProblemsWithoutToken(t *testing.T) {
 	dir := newDataDir(t)
 	stubServe(t, func(ln net.Listener, h http.Handler) error {

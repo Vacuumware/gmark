@@ -141,14 +141,18 @@ func serve(dataDir string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("cannot listen on %s: %v", cfg.Listen, err)
 	}
 	defer ln.Close()
+	enable := "gmark: run 'gmark link' to print the enable links\n"
+	if !cfg.RequireToken {
+		enable = "gmark: require_token is false: listed origins need no token\n"
+	}
 	_, err = fmt.Fprintf(stdout, "gmark: data directory %s\n"+
-		"gmark: listen address %s\n"+
-		"gmark: run 'gmark link' to print the enable links\n", dataDir, cfg.Listen)
+		"gmark: listen address %s\n%s", dataDir, cfg.Listen, enable)
 	if err != nil {
 		return fmt.Errorf("cannot write the start-up message: %v", err)
 	}
 	logger := log.New(stderr, "gmark: ", log.LstdFlags)
-	if err := serveHTTP(ln, httpapi.New(dataDir, cfg.Origins, overlay.Script, notify.New(cfg.Notify, logger), logger)); err != nil {
+	h := httpapi.New(dataDir, cfg.Origins, cfg.RequireToken, overlay.ScriptFor(cfg.RequireToken), notify.New(cfg.Notify, logger), logger)
+	if err := serveHTTP(ln, h); err != nil {
 		return fmt.Errorf("server stopped: %v", err)
 	}
 	return nil

@@ -84,6 +84,17 @@ func newTestServer(t *testing.T) *testServer {
 
 func newTestServerWithNotify(t *testing.T, cfg *config.Notify) *testServer {
 	t.Helper()
+	return newTestServerWith(t, cfg, true)
+}
+
+// newNoTokenServer returns a server for "require_token": false.
+func newNoTokenServer(t *testing.T) *testServer {
+	t.Helper()
+	return newTestServerWith(t, nil, false)
+}
+
+func newTestServerWith(t *testing.T, cfg *config.Notify, requireToken bool) *testServer {
+	t.Helper()
 	dir := t.TempDir()
 	tok, err := config.EnsureToken(dir)
 	if err != nil {
@@ -92,7 +103,7 @@ func newTestServerWithNotify(t *testing.T, cfg *config.Notify) *testServer {
 	logs := &bytes.Buffer{}
 	logger := log.New(logs, "", 0)
 	n := notify.New(cfg, logger)
-	h := New(dir, []string{origin, otherOrigin}, overlay.Script, n, logger)
+	h := New(dir, []string{origin, otherOrigin}, requireToken, overlay.ScriptFor(requireToken), n, logger)
 	return &testServer{t: t, dir: dir, token: tok, handler: h, notify: n, logs: logs}
 }
 
@@ -731,5 +742,130 @@ func TestNotifyFailureKeepsMark(t *testing.T) {
 	wantStatus(t, list, http.StatusOK)
 	if !strings.Contains(list.Body.String(), `"M-1"`) {
 		t.Errorf("list misses M-1: %s", list.Body.String())
+	}
+}
+
+func TestNoTokenScript(t *testing.T) {
+	s := newNoTokenServer(t)
+	rec := s.do(http.MethodGet, "/gmark.js", "", "", "")
+	wantStatus(t, rec, http.StatusOK)
+	body := rec.Body.Bytes()
+	if !bytes.Equal(body, overlay.ScriptFor(false)) || !bytes.Contains(body, []byte("var REQUIRE_TOKEN = false;")) {
+		t.Error("script should be served with REQUIRE_TOKEN = false")
+	}
+	if bytes.Contains(body, []byte(s.token)) {
+		t.Error("script contains the token")
+	}
+}
+
+func TestNoTokenAcceptsListedOriginWithoutToken(t *testing.T) {
+	s := newNoTokenServer(t)
+	other, _ := config.NewToken()
+	// No token, the right token, and a wrong token (say, an old one still
+	// stored in a browser) are all accepted: the token header is ignored.
+	for i, tok := range []string{"", s.token, other} {
+		rec := s.do(http.MethodPost, "/marks", origin, tok, elementBody)
+		wantStatus(t, rec, http.StatusCreated)
+		wantCORS(t, rec, origin)
+		if !strings.Contains(rec.Body.String(), `"M-`+strconv.Itoa(i+1)+`"`) {
+			t.Errorf("POST %d: body %s", i, rec.Body.String())
+		}
+
+		rec = s.do(http.MethodGet, "/marks?url="+url.QueryEscape(pageURL), otherOrigin, tok, "")
+		wantStatus(t, rec, http.StatusOK)
+		wantCORS(t, rec, otherOrigin)
+		var list []map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list) != i+1 {
+			t.Errorf("GET %d: %d marks, err %v", i, len(list), err)
+		}
+	}
+
+	for _, method := range []string{http.MethodDelete, http.MethodPut} {
+		rec := s.do(method, "/marks", origin, "", "")
+		wantError(t, rec, http.StatusMethodNotAllowed)
+	}
+	if strings.Contains(s.logs.String(), s.token) {
+		t.Error("log contains the token")
+	}
+}
+
+func TestNoTokenKeepsOriginChecks(t *testing.T) {
+	s := newNoTokenServer(t)
+	bad := []string{"", "http://evil.example", "http://localhost:3001", "http://localhost:3000/", "null", "*"}
+	for _, o := range bad {
+		for _, tok := range []string{"", s.token} {
+			for _, method := range []string{http.MethodOptions, http.MethodGet, http.MethodPost} {
+				rec := s.do(method, "/marks?url="+url.QueryEscape(pageURL), o, tok, elementBody)
+				wantError(t, rec, http.StatusForbidden)
+				wantNoCORS(t, rec)
+			}
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/marks?url=x", nil)
+	req.Header.Add("Origin", origin)
+	req.Header.Add("Origin", otherOrigin)
+	rec := httptest.NewRecorder()
+	s.handler.ServeHTTP(rec, req)
+	wantError(t, rec, http.StatusForbidden)
+
+	if files := s.markFiles(); len(files) != 0 {
+		t.Fatalf("marks saved from a rejected origin: %v", files)
+	}
+}
+
+func TestNoTokenStillRejectsBodyContainingToken(t *testing.T) {
+	s := newNoTokenServer(t)
+	body := edit(t, elementBody, func(m map[string]any) { m["title"] = "see " + s.token })
+	rec := s.do(http.MethodPost, "/marks", origin, "", body)
+	msg := wantError(t, rec, http.StatusBadRequest)
+	if !strings.Contains(msg, "token") || strings.Contains(msg, s.token) {
+		t.Errorf("error message %q", msg)
+	}
+	if files := s.markFiles(); len(files) != 0 {
+		t.Fatalf("body containing the token was saved: %v", files)
+	}
+
+	// Without a token file there is no token to refuse, and marks still save.
+	if err := os.Remove(config.TokenPath(s.dir)); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, s.do(http.MethodPost, "/marks", origin, "", elementBody), http.StatusCreated)
+	wantStatus(t, s.do(http.MethodGet, "/marks?url=x", origin, "", ""), http.StatusOK)
+}
+
+// In no-token mode only a missing token file lets POST /marks skip the body
+// check. Any other token file problem means the body cannot be checked, so
+// POST is refused; GET does not need the token and still works.
+func TestNoTokenBadTokenFileRejectsPost(t *testing.T) {
+	cases := map[string]func(path string) error{
+		"unreadable": func(p string) error { os.Remove(p); return os.Mkdir(p, 0o700) },
+		"empty":      func(p string) error { return os.WriteFile(p, nil, 0o600) },
+		"not b64":    func(p string) error { return os.WriteFile(p, []byte(strings.Repeat("!", 43)+"\n"), 0o600) },
+	}
+	for name, breakFile := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := newNoTokenServer(t)
+			if err := breakFile(config.TokenPath(s.dir)); err != nil {
+				t.Fatal(err)
+			}
+			withToken := edit(t, elementBody, func(m map[string]any) { m["title"] = "see " + s.token })
+			for _, body := range []string{elementBody, withToken} {
+				rec := s.do(http.MethodPost, "/marks", origin, "", body)
+				wantError(t, rec, http.StatusInternalServerError)
+				wantCORS(t, rec, origin)
+			}
+			if files := s.markFiles(); len(files) != 0 {
+				t.Fatalf("marks saved while the body could not be checked: %v", files)
+			}
+			wantStatus(t, s.do(http.MethodGet, "/marks?url=x", origin, "", ""), http.StatusOK)
+			logs := s.logs.String()
+			if !strings.Contains(logs, "token") {
+				t.Errorf("token file problem not logged: %q", logs)
+			}
+			if strings.Contains(logs, s.token) {
+				t.Error("log contains the token")
+			}
+		})
 	}
 }

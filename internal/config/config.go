@@ -26,6 +26,9 @@ type Config struct {
 	Listen  string
 	Origins []string
 	Notify  *Notify
+	// RequireToken is true unless config.json sets "require_token": false.
+	// When false, browser mark requests need only a listed origin.
+	RequireToken bool
 }
 
 // Notify describes the optional command run when a new mark is saved.
@@ -38,6 +41,8 @@ type fileConfig struct {
 	Listen  string      `json:"listen"`
 	Origins []string    `json:"origins"`
 	Notify  *fileNotify `json:"notify"`
+	// RequireToken is raw so that null is an error rather than "not set".
+	RequireToken json.RawMessage `json:"require_token"`
 }
 
 type fileNotify struct {
@@ -129,7 +134,16 @@ func Parse(data []byte) (*Config, error) {
 		}
 	}
 
-	cfg := &Config{Listen: fc.Listen, Origins: fc.Origins}
+	cfg := &Config{Listen: fc.Listen, Origins: fc.Origins, RequireToken: true}
+	if fc.RequireToken != nil {
+		switch string(fc.RequireToken) {
+		case "true":
+		case "false":
+			cfg.RequireToken = false
+		default:
+			return nil, fmt.Errorf(`"require_token" must be true or false, got %s`, fc.RequireToken)
+		}
+	}
 	if fc.Notify != nil {
 		if len(fc.Notify.Command) == 0 || fc.Notify.Command[0] == "" {
 			return nil, errors.New(`"notify.command" must name a program`)

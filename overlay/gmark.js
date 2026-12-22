@@ -5,6 +5,11 @@
 (function () {
   "use strict";
 
+  // The server serves this line as false when config.json has
+  // "require_token": false. Then the overlay turns on without the enable
+  // link and sends no token.
+  var REQUIRE_TOKEN = true;
+
   var script = document.currentScript;
   if (!script || !script.src) return;
 
@@ -75,7 +80,7 @@
 
   var IDENT = /^(?:--|-?[A-Za-z_\u0080-\uFFFF])[\w\u0080-\uFFFF-]*$/;
 
-  var token = null; // the token in use; null while off
+  var token = null; // the token in use; "" when no token is required; null while off
   var state = "off"; // off, idle, armed, saving
   var ui = null;
   var gesture = null;
@@ -89,11 +94,13 @@
 
   // --- enabling and the token ---
 
+  // Without REQUIRE_TOKEN, an enable link is still taken out of the address
+  // bar and stored, but the overlay sends no token.
   function enable() {
     var fromLink = takeFragmentToken();
     if (fromLink) storeToken(fromLink);
-    var t = fromLink || storedToken();
-    if (!t) return;
+    var t = REQUIRE_TOKEN ? fromLink || storedToken() : "";
+    if (REQUIRE_TOKEN && !t) return;
     if (t === token) {
       // Already on: reopening the enable link refreshes the saved marks.
       if (ui) loadMarks();
@@ -142,7 +149,8 @@
   }
 
   // reject401 handles a 401 for a request sent with token sent. It returns
-  // "stale", "switched" (to a newer stored token), or "off".
+  // "stale", "switched" (to a newer stored token), or "off". A 401 for a
+  // request sent without a token means the server now requires one.
   function reject401(sent) {
     if (sent !== token) return "stale";
     var stored = storedToken();
@@ -503,16 +511,16 @@
     return location.origin + location.pathname + location.search;
   }
 
-  // request sends the token in a header, never in the URL, and resolves to
-  // {status, data} once the whole body is read, or rejects on a network
-  // error or after the timeout.
+  // request sends the token sent in a header, never in the URL, and no
+  // token header when sent is "". It resolves to {status, data} once the
+  // whole body is read, or rejects on a network error or after the timeout.
   function request(method, path, sent, body) {
     var ctrl = new AbortController();
     var timer = setTimeout(function () {
       ctrl.abort();
     }, REQUEST_TIMEOUT);
     var headers = {};
-    headers[TOKEN_HEADER] = sent;
+    if (sent) headers[TOKEN_HEADER] = sent;
     if (body) headers["Content-Type"] = "application/json";
     return fetch(BASE + path, {
       method: method,

@@ -1,11 +1,13 @@
 // Package httpapi serves the overlay script and the /marks endpoints, with
-// the origin and token checks in front of every mark request.
+// the origin check, and the token check unless require_token is false, in
+// front of every mark request.
 package httpapi
 
 import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"path/filepath"
@@ -23,31 +25,35 @@ const MaxBodySize = 64 << 10
 const TokenHeader = "X-Gmark-Token"
 
 type handler struct {
-	dataDir string
-	origins map[string]bool
-	store   *marks.Store
-	script  []byte
-	notify  *notify.Notifier
-	log     *log.Logger
+	dataDir      string
+	origins      map[string]bool
+	requireToken bool
+	store        *marks.Store
+	script       []byte
+	notify       *notify.Notifier
+	log          *log.Logger
 }
 
 // New returns the HTTP handler for the data directory dataDir. Mark requests
-// are accepted only from the exact origins listed. script is served at
-// /gmark.js. The token file is read on every mark request, so a rotated
-// token takes effect without a restart. notifier is started for every mark
-// created through POST /marks; nil means no notify command is configured.
-func New(dataDir string, origins []string, script []byte, notifier *notify.Notifier, logger *log.Logger) http.Handler {
+// are accepted only from the exact origins listed. When requireToken is
+// true they also need the current token; when false the token header is
+// ignored. script is served at /gmark.js. The token file is read on every
+// mark request, so a rotated token takes effect without a restart. notifier
+// is started for every mark created through POST /marks; nil means no notify
+// command is configured.
+func New(dataDir string, origins []string, requireToken bool, script []byte, notifier *notify.Notifier, logger *log.Logger) http.Handler {
 	allowed := make(map[string]bool, len(origins))
 	for _, o := range origins {
 		allowed[o] = true
 	}
 	return &handler{
-		dataDir: dataDir,
-		origins: allowed,
-		store:   marks.New(dataDir),
-		script:  script,
-		notify:  notifier,
-		log:     logger,
+		dataDir:      dataDir,
+		origins:      allowed,
+		requireToken: requireToken,
+		store:        marks.New(dataDir),
+		script:       script,
+		notify:       notifier,
+		log:          logger,
 	}
 }
 
@@ -76,8 +82,8 @@ func (h *handler) serveScript(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveMarks checks, in order: origin (403 without CORS headers), preflight
-// (204), token (401 with CORS headers, so the overlay can read the status),
-// then handles the request.
+// (204), token if required (401 with CORS headers, so the overlay can read
+// the status), then handles the request.
 func (h *handler) serveMarks(w http.ResponseWriter, r *http.Request) {
 	origins := r.Header.Values("Origin")
 	if len(origins) != 1 || !h.origins[origins[0]] {
@@ -95,10 +101,21 @@ func (h *handler) serveMarks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, ok := h.checkToken(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "missing or wrong token")
-		return
+	var token string
+	if h.requireToken {
+		var ok bool
+		token, ok = h.checkToken(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "missing or wrong token")
+			return
+		}
+	} else if r.Method == http.MethodPost {
+		var ok bool
+		token, ok = h.tokenForBodyCheck()
+		if !ok {
+			writeError(w, http.StatusInternalServerError, "cannot read the token file to check the body")
+			return
+		}
 	}
 
 	switch r.Method {
@@ -129,6 +146,23 @@ func (h *handler) checkToken(r *http.Request) (string, bool) {
 	return current, true
 }
 
+// tokenForBodyCheck returns the current token when require_token is false,
+// so POST /marks can still refuse bodies that contain it. Only a missing
+// token file means there is no token to refuse ("", true). Any other problem
+// with the token file returns false, because the body cannot be checked.
+func (h *handler) tokenForBodyCheck() (string, bool) {
+	current, err := config.ReadToken(h.dataDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", true
+	}
+	if err != nil {
+		// ReadToken errors never include the token value.
+		h.log.Printf("rejecting mark: %v", err)
+		return "", false
+	}
+	return current, true
+}
+
 func (h *handler) createMark(w http.ResponseWriter, r *http.Request, token string) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodySize))
 	if err != nil {
@@ -145,7 +179,7 @@ func (h *handler) createMark(w http.ResponseWriter, r *http.Request, token strin
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if containsToken(body, token) {
+	if token != "" && containsToken(body, token) {
 		writeError(w, http.StatusBadRequest, "body must not contain the gmark token")
 		return
 	}

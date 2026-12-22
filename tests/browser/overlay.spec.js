@@ -591,3 +591,63 @@ test("marks saved on a page with a fragment are shown on the page without it", a
   const [m] = await waitForMarks(gm, 1);
   expect(m.url).toBe(`${gm.origin}/index.html`);
 });
+
+// --- "require_token": false ---
+
+test.describe("without a required token", () => {
+  test.use({ gmConfig: { require_token: false } });
+
+  test("the overlay turns on without the enable link and sends no token", async ({ page, gm }) => {
+    const requests = [];
+    page.on("request", (r) => r.url().startsWith(`${gm.base}/marks`) && r.method() !== "OPTIONS" && requests.push(r));
+    await open(page, gm, "index.html", "");
+    expect(await storedToken(page)).toBeNull();
+    expect(await overlayState(page)).toBe("idle");
+
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.element.selector).toBe("#target");
+    await waitIdle(page);
+    await expect(badges(page)).toHaveText(["1"]);
+
+    await expect.poll(() => requests.map((r) => r.method()).sort()).toEqual(["GET", "GET", "POST"]);
+    for (const r of requests) {
+      expect(await r.headerValue("x-gmark-token")).toBeNull();
+    }
+    expect(await page.evaluate(() => window.targetClicks)).toBe(0);
+  });
+
+  test("an old stored token is ignored and kept", async ({ page, gm }) => {
+    const old = gm.rotate();
+    gm.rotate();
+    await page.addInitScript((t) => localStorage.setItem("gmark.token", t), old);
+    await open(page, gm, "index.html", "");
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitForMarks(gm, 1);
+    await waitIdle(page);
+    await expect(page.locator("gmark-overlay")).toHaveCount(1);
+    expect(await storedToken(page)).toBe(old);
+  });
+
+  test("an enable link is still taken out of the address bar", async ({ page, gm }) => {
+    await open(page, gm, "index.html?plan=pro", gm.token);
+    expect(page.url()).toBe(`${gm.origin}/index.html?plan=pro`);
+    expect(await overlayState(page)).toBe("idle");
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("tap selects an element", async ({ page, gm }) => {
+      await open(page, gm, "index.html", "");
+      await arm(page, true);
+      const c = await center(page, "#target");
+      await page.touchscreen.tap(c.x, c.y);
+      const [m] = await waitForMarks(gm, 1);
+      expect(m.element.selector).toBe("#target");
+      expect(await page.evaluate(() => window.targetClicks)).toBe(0);
+    });
+  });
+});

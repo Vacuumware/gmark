@@ -68,7 +68,9 @@ function tokenFromLinks(out) {
 }
 
 const test = base.test.extend({
-  gm: async ({}, use) => {
+  // gmConfig holds extra config.json fields, set with test.use({ gmConfig: {...} }).
+  gmConfig: [{}, { option: true }],
+  gm: async ({ gmConfig }, use) => {
     let gmarkBase = "";
     const site = await startSite(() => gmarkBase);
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "gmark-browser-data-"));
@@ -76,7 +78,7 @@ const test = base.test.extend({
     gmarkBase = `http://127.0.0.1:${port}`;
     fs.writeFileSync(
       path.join(dataDir, "config.json"),
-      JSON.stringify({ listen: `127.0.0.1:${port}`, origins: [site.origin] })
+      JSON.stringify({ listen: `127.0.0.1:${port}`, origins: [site.origin], ...gmConfig })
     );
     const token = tokenFromLinks(gmarkCLI(dataDir, "link"));
     const proc = spawn(process.env.GMARK_BIN, ["serve", "--data", dataDir], { stdio: ["ignore", "ignore", "pipe"] });

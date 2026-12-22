@@ -55,6 +55,7 @@ Create `config.json` in the data directory:
 - `listen`: address and port of the server. Use your machine's Tailscale IP so it is not reachable from other networks.
 - `origins`: the exact origins (`scheme://host[:port]`, no path, no trailing slash) of the sites you want to mark. Only these may save or read marks.
 - `notify`: optional; see [Notify hook](#notify-hook).
+- `require_token`: optional, `true` or `false`; default `true`. See [Using gmark without the token](#using-gmark-without-the-token).
 
 Unknown fields are an error. The config is read once at start, so restart `gmark serve` after changing it.
 
@@ -86,7 +87,7 @@ Add one tag to the development build of your site, pointing at the gmark server:
 <script src="http://100.64.0.1:7391/gmark.js"></script>
 ```
 
-Without a stored token the overlay does nothing. With one, a small button appears in the bottom-right corner. Tap it, then tap an element or drag a box. Each saved mark is drawn on the page with its number. Tap the button again, or press Escape, to cancel.
+Without a stored token the overlay does nothing, unless `require_token` is `false`. With one, a small button appears in the bottom-right corner. Tap it, then tap an element or drag a box. Each saved mark is drawn on the page with its number. Tap the button again, or press Escape, to cancel.
 
 Remove the tag before release.
 
@@ -101,6 +102,30 @@ gmark token rotate
 ```
 
 This replaces the token and prints the new enable links. The running server uses the new token at once; overlays with the old token turn themselves off.
+
+## Using gmark without the token
+
+If you use gmark only over Tailscale, you can turn off the token:
+
+```json
+{
+  "listen": "100.64.0.1:7391",
+  "origins": ["http://mydev.tailnet.ts.net:3000"],
+  "require_token": false
+}
+```
+
+With `"require_token": false`:
+
+- The overlay turns on by itself on the listed sites. You do not need the enable link.
+- The server accepts mark requests without a token. A token sent by a browser that was enabled earlier is ignored.
+- The origin check stays: only the listed `origins` can save or read marks.
+- The server still listens only on `listen`.
+- A new mark that contains the token is still refused. If the token file exists but cannot be read, new marks are refused until it is fixed (`gmark token rotate` writes a fresh one).
+
+Then your tailnet and the `origins` list are the only protection, so use this over Tailscale only, never on a network others can reach. The token file is still kept, and setting `require_token` back to `true` (or removing it) and restarting brings the token check back.
+
+The value must be `true` or `false`; anything else, such as `"false"` in quotes or `null`, is a config error. gmark never turns the token off by itself.
 
 ## Notify hook
 

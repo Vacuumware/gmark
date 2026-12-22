@@ -42,6 +42,35 @@ func TestParseDefaults(t *testing.T) {
 	}
 }
 
+func TestParseRequireToken(t *testing.T) {
+	const ok = `"listen": ":7391", "origins": ["http://localhost:3000"]`
+	cases := map[string]bool{
+		`{` + ok + `}`:                          true,
+		`{` + ok + `, "require_token": true}`:   true,
+		`{` + ok + `, "require_token": false}`:  false,
+		`{` + ok + `, "require_token":false }`:  false,
+		`{"require_token": false, ` + ok + `}`:  false,
+		`{` + ok + `, "require_token":  true }`: true,
+	}
+	for in, want := range cases {
+		cfg, err := Parse([]byte(in))
+		if err != nil {
+			t.Errorf("%s: %v", in, err)
+			continue
+		}
+		if cfg.RequireToken != want {
+			t.Errorf("%s: RequireToken = %v, want %v", in, cfg.RequireToken, want)
+		}
+	}
+
+	for _, v := range []string{`"false"`, `"true"`, `null`, `0`, `1`, `[]`, `{}`, `"no"`} {
+		_, err := Parse([]byte(`{` + ok + `, "require_token": ` + v + `}`))
+		if err == nil || !strings.Contains(err.Error(), `"require_token" must be true or false`) {
+			t.Errorf("require_token %s: err = %v", v, err)
+		}
+	}
+}
+
 func TestParseValidListen(t *testing.T) {
 	for _, l := range []string{":7391", "127.0.0.1:1", "[::1]:65535", "localhost:7391"} {
 		in := `{"listen": "` + l + `", "origins": ["http://localhost:3000"]}`
