@@ -10,11 +10,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vacuumware/gmark/internal/config"
 	"github.com/vacuumware/gmark/internal/marks"
+	"github.com/vacuumware/gmark/internal/notify"
 	"github.com/vacuumware/gmark/overlay"
 )
 
@@ -69,10 +73,16 @@ type testServer struct {
 	dir     string
 	token   string
 	handler http.Handler
+	notify  *notify.Notifier
 	logs    *bytes.Buffer
 }
 
 func newTestServer(t *testing.T) *testServer {
+	t.Helper()
+	return newTestServerWithNotify(t, nil)
+}
+
+func newTestServerWithNotify(t *testing.T, cfg *config.Notify) *testServer {
 	t.Helper()
 	dir := t.TempDir()
 	tok, err := config.EnsureToken(dir)
@@ -80,8 +90,10 @@ func newTestServer(t *testing.T) *testServer {
 		t.Fatal(err)
 	}
 	logs := &bytes.Buffer{}
-	h := New(dir, []string{origin, otherOrigin}, overlay.Script, log.New(logs, "", 0))
-	return &testServer{t: t, dir: dir, token: tok, handler: h, logs: logs}
+	logger := log.New(logs, "", 0)
+	n := notify.New(cfg, logger)
+	h := New(dir, []string{origin, otherOrigin}, overlay.Script, n, logger)
+	return &testServer{t: t, dir: dir, token: tok, handler: h, notify: n, logs: logs}
 }
 
 // do sends a request. Empty origin or token leaves that header out.
@@ -630,5 +642,94 @@ func TestOverHTTP(t *testing.T) {
 	}
 	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != origin {
 		t.Errorf("Access-Control-Allow-Origin = %q", got)
+	}
+}
+
+// notifyScript writes an executable notify command that appends one line per
+// run to runs: its arguments, the environment variables, and whether the mark
+// file already held the mark when it ran. It then exits with status.
+func notifyScript(t *testing.T, runs string, status int) []string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "notify.sh")
+	body := `#!/bin/sh
+saved=no
+grep -q "\"id\": \"$GMARK_MARK_ID\"" "$GMARK_MARK_FILE" && saved=yes
+echo "args=$* id=$GMARK_MARK_ID file=$GMARK_MARK_FILE saved=$saved" >> "$1"
+exit ` + strconv.Itoa(status) + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return []string{path, runs}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestNotifyRunsOncePerNewMark(t *testing.T) {
+	runs := filepath.Join(t.TempDir(), "runs")
+	s := newTestServerWithNotify(t, &config.Notify{Command: notifyScript(t, runs, 0), Timeout: 5 * time.Second})
+
+	wantStatus(t, s.post(elementBody), http.StatusCreated)
+	wantStatus(t, s.post(boxBody), http.StatusCreated)
+	// Requests that create no mark never notify.
+	wantStatus(t, s.post(`{"kind":"nope"}`), http.StatusBadRequest)
+	wantStatus(t, s.do(http.MethodPost, "/marks", origin, "wrong", elementBody), http.StatusUnauthorized)
+	wantStatus(t, s.list(pageURL), http.StatusOK)
+	s.notify.Wait()
+
+	marksDir := config.MarksDir(s.dir)
+	if !filepath.IsAbs(marksDir) {
+		t.Fatalf("test data directory %q is not absolute", marksDir)
+	}
+	var want []string
+	for _, id := range []string{"M-1", "M-2"} {
+		file := filepath.Join(marksDir, id+".json")
+		want = append(want, "args="+runs+" "+id+" id="+id+" file="+file+" saved=yes")
+	}
+	lines := strings.Split(strings.TrimSpace(readFile(t, runs)), "\n")
+	sort.Strings(lines)
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Errorf("notify runs:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+	if s.logs.Len() != 0 {
+		t.Errorf("unexpected log output: %q", s.logs.String())
+	}
+}
+
+func TestNotifyFailureKeepsMark(t *testing.T) {
+	runs := filepath.Join(t.TempDir(), "runs")
+	s := newTestServerWithNotify(t, &config.Notify{Command: notifyScript(t, runs, 1), Timeout: 5 * time.Second})
+
+	rec := s.post(elementBody)
+	wantStatus(t, rec, http.StatusCreated)
+	s.notify.Wait()
+
+	if got := s.logs.String(); !strings.Contains(got, "M-1") || !strings.Contains(got, "exit status 1") {
+		t.Errorf("log should report the failed notify for M-1: %q", got)
+	}
+	if got := strings.Count(readFile(t, runs), "\n"); got != 1 {
+		t.Errorf("notify ran %d times, want 1 (no retry)", got)
+	}
+	m, err := marks.New(s.dir).Get("M-1")
+	if err != nil {
+		t.Fatalf("mark lost after failed notify: %v", err)
+	}
+	stored, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(stored), strings.TrimSpace(rec.Body.String()); got != want {
+		t.Errorf("mark changed after failed notify:\n%s\nwant:\n%s", got, want)
+	}
+	list := s.list(pageURL)
+	wantStatus(t, list, http.StatusOK)
+	if !strings.Contains(list.Body.String(), `"M-1"`) {
+		t.Errorf("list misses M-1: %s", list.Body.String())
 	}
 }

@@ -8,10 +8,12 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/vacuumware/gmark/internal/config"
 	"github.com/vacuumware/gmark/internal/marks"
+	"github.com/vacuumware/gmark/internal/notify"
 )
 
 // MaxBodySize is the largest accepted POST /marks body, in bytes.
@@ -25,14 +27,16 @@ type handler struct {
 	origins map[string]bool
 	store   *marks.Store
 	script  []byte
+	notify  *notify.Notifier
 	log     *log.Logger
 }
 
 // New returns the HTTP handler for the data directory dataDir. Mark requests
 // are accepted only from the exact origins listed. script is served at
 // /gmark.js. The token file is read on every mark request, so a rotated
-// token takes effect without a restart.
-func New(dataDir string, origins []string, script []byte, logger *log.Logger) http.Handler {
+// token takes effect without a restart. notifier is started for every mark
+// created through POST /marks; nil means no notify command is configured.
+func New(dataDir string, origins []string, script []byte, notifier *notify.Notifier, logger *log.Logger) http.Handler {
 	allowed := make(map[string]bool, len(origins))
 	for _, o := range origins {
 		allowed[o] = true
@@ -42,6 +46,7 @@ func New(dataDir string, origins []string, script []byte, logger *log.Logger) ht
 		origins: allowed,
 		store:   marks.New(dataDir),
 		script:  script,
+		notify:  notifier,
 		log:     logger,
 	}
 }
@@ -150,7 +155,20 @@ func (h *handler) createMark(w http.ResponseWriter, r *http.Request, token strin
 		writeError(w, http.StatusInternalServerError, "cannot save mark")
 		return
 	}
+	h.startNotify(saved.ID)
 	writeJSON(w, http.StatusCreated, saved)
+}
+
+func (h *handler) startNotify(id string) {
+	if h.notify == nil {
+		return
+	}
+	file, err := filepath.Abs(h.store.Path(id))
+	if err != nil {
+		h.log.Printf("notify command for %s not run: %v", id, err)
+		return
+	}
+	h.notify.Start(id, file)
 }
 
 func (h *handler) listMarks(w http.ResponseWriter, r *http.Request) {

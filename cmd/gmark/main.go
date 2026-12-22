@@ -14,6 +14,7 @@ import (
 
 	"github.com/vacuumware/gmark/internal/config"
 	"github.com/vacuumware/gmark/internal/httpapi"
+	"github.com/vacuumware/gmark/internal/notify"
 	"github.com/vacuumware/gmark/overlay"
 )
 
@@ -147,7 +148,7 @@ func serve(dataDir string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("cannot write the start-up message: %v", err)
 	}
 	logger := log.New(stderr, "gmark: ", log.LstdFlags)
-	if err := serveHTTP(ln, httpapi.New(dataDir, cfg.Origins, overlay.Script, logger)); err != nil {
+	if err := serveHTTP(ln, httpapi.New(dataDir, cfg.Origins, overlay.Script, notify.New(cfg.Notify, logger), logger)); err != nil {
 		return fmt.Errorf("server stopped: %v", err)
 	}
 	return nil
