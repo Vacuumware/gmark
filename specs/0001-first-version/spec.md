@@ -173,7 +173,10 @@ When the overlay loads, and again whenever a `hashchange` event fires (opening t
 2. If a token is stored, the overlay turns on and loads saved marks (§6.3). Otherwise it does nothing and adds nothing to the page.
 3. The overlay finds the gmark server from the address it was loaded from: it reads `document.currentScript.src` while the script first runs, and uses that URL's origin as the server base URL. The script is served unchanged.
 4. The overlay adds its host element once the document is parsed: immediately if `document.readyState` is not `loading`, otherwise on `DOMContentLoaded`. This also works when the script is `async` or injected after parsing.
-5. If the server later rejects the token (§6.4, status 401), the overlay acts only if the token it sent is still the token it is using and still the stored value (another tab, or the same tab through a new enable fragment, may have saved a new token after rotation). Then it deletes the stored token, removes its own elements, and shows nothing more. A late 401 for an older token is ignored.
+5. If the server later rejects the token (§6.4, status 401), the overlay checks which token it sent:
+   - If that token is no longer the one this overlay is using, the 401 is stale and is ignored.
+   - If it is still in use, and `localStorage` holds a different token (another tab enabled a newer one), the overlay switches to the stored token and reloads the saved marks.
+   - If it is still in use, and storage holds the same token or none, the overlay deletes the stored token, removes its own elements, and turns off.
 
 `localStorage` is per site origin, so enabling one site does not enable another.
 
@@ -306,7 +309,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 
 - The overlay sends `POST /marks` with a 10 second timeout (`AbortController`) and enters **saving**: the capture layer stays, so the page does not react, and new gestures and the corner button are ignored until the request ends.
 - On success, it draws the new numbered mark, returns to idle, and shows the corner button.
-- On a rejection from the server (4xx or 5xx), it shows "mark not saved" near the corner button. On timeout or network error, the server may still have saved the mark, so it shows "save not confirmed; reload to check". In both cases it returns to idle, reloads the saved marks for the page, and retries nothing automatically.
+- On a rejection from the server with a 4xx status, it shows "mark not saved" near the corner button. On a 5xx status, timeout, or network error, the server may still have saved the mark, so it shows "save not confirmed; reload to check". In both cases it returns to idle, reloads the saved marks for the page, and retries nothing automatically.
 
 ### 7.8 Numbered marks
 
@@ -326,7 +329,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 - **Next number**: under the lock, `max(highest number among files in marks/, number stored in marks/.highest) + 1`. `marks/.highest` holds a single integer. If it is missing, only the files count. If it exists but is not a single positive integer, creating a mark fails with an error; nothing is guessed.
 - **Create order**: first write the new number to `.highest` (temporary file, `fsync`, rename), then write the mark file (`marks/.M-<n>.json.tmp`, `fsync`, rename to `marks/M-<n>.json`). If the process crashes between the two, that number is skipped. A gap is fine; reuse is not.
 - Temporary files left by a crash are ignored by readers and never deleted automatically. The next write to the same temporary path replaces it, under the lock.
-- **Delete**: under the lock, first make sure `.highest` is at least the number of the mark being deleted (write it if needed, as in create order), then remove the file. This keeps the high-water mark even if `.highest` was missing. If `.highest` exists but is malformed, delete fails with an error, like create. After removal, the `marks/` directory is fsynced before deletion is confirmed. Deleting a missing mark returns "not found".
+- **Delete**: under the lock, first check that `marks/M-<n>.json` exists; if not, return "not found" and change nothing. Then make sure `.highest` is at least the number of the mark being deleted (write it if needed, as in create order), then remove the file. This keeps the high-water mark even if `.highest` was missing. If `.highest` exists but is malformed, delete fails with an error, like create. After removal, the `marks/` directory is fsynced before deletion is confirmed. Deleting a missing mark returns "not found".
 - Every rename is followed by an `fsync` of the directory that holds the file, so the order also survives power loss.
 - Readers only treat files whose names match `M-<n>.json`, where `<n>` is a positive decimal integer without leading zeros, as marks; `.highest` and temporary files are ignored. The next-number scan uses the number in the file name, not the contents.
 - A file that disappears between listing the directory and reading it (a concurrent delete) is skipped. Only a file that exists but cannot be parsed is reported.
@@ -350,7 +353,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
   - `list_marks`: optional `url` filter. Returns all marks, or those for that URL, ordered by number.
   - `get_mark`: `id`. Returns the full mark, or an error if not found.
   - `delete_mark`: `id`. Deletes the mark file and confirms, or reports not found.
-- Each tool's `inputSchema` is a JSON Schema object: `list_marks` takes optional string `url`; `get_mark` and `delete_mark` require string `id` matching `^M-[0-9]+$`.
+- Each tool's `inputSchema` is a JSON Schema object: `list_marks` takes optional string `url`; `get_mark` and `delete_mark` require string `id` matching `^M-[1-9][0-9]*$`.
 - Tool results are the mark JSON as text content. A missing mark, or an invalid `id`, is a tool result with `isError: true` and a plain message, not a JSON-RPC error. Unknown methods return JSON-RPC error `-32601`.
 
 ## 11. Open Judgment Calls
