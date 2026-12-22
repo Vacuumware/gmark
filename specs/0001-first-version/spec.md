@@ -135,7 +135,8 @@ Field rules:
 The overlay builds a CSS selector that finds the element again when possible:
 1. If the element has an `id` that is unique in the document and a valid CSS identifier, use `#id`.
 2. Otherwise walk up from the element to `body` (or to the nearest ancestor with a unique ID). Each step is the tag name, plus `:nth-of-type(n)` when it has siblings with the same tag. Join steps with ` > `.
-3. If the result does not match exactly the element, keep it anyway; the HTML snippet and rectangle still describe the place.
+3. If the element is `body` or `html` itself, the selector is its tag name.
+4. If the result does not match exactly the element, keep it anyway; the HTML snippet and rectangle still describe the place.
 
 Selectors are hints for agents, not guaranteed stable identifiers.
 
@@ -186,9 +187,9 @@ Every request to `/marks` sends the header `X-Gmark-Token: <token>`. The token i
 
 ### 5.4 Rotation
 
-- `gmark token rotate` writes a new token to a temporary file and renames it over `token` (atomic). It prints the new enable links, the same as `gmark link`.
+- `gmark token rotate` replaces the token as described in §5.1 (Rotation). It prints the new enable links, the same as `gmark link`.
 - The running server reads the token file on every request that needs the token, so rotation takes effect immediately without a restart.
-- After rotation the old token gets 401, and browsers that stored it turn the overlay off (§5.2).
+- After rotation the old token gets 401, and overlays handle it as in §5.2 step 5.
 
 ### 5.5 Token check
 
@@ -309,7 +310,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 
 - The overlay sends `POST /marks` with a 10 second timeout (`AbortController`) and enters **saving**: the capture layer stays, so the page does not react, and new gestures and the corner button are ignored until the request ends.
 - On success, it draws the new numbered mark, returns to idle, and shows the corner button.
-- On a rejection from the server with a 4xx status, it shows "mark not saved" near the corner button. On a 5xx status, timeout, or network error, the server may still have saved the mark, so it shows "save not confirmed; reload to check". In both cases it returns to idle, reloads the saved marks for the page, and retries nothing automatically.
+- A 401 is handled by the rules in §5.2 step 5 first: if the overlay turns off, no message is shown and marks are not reloaded; if it switches to a newer stored token, it returns to idle and reloads the saved marks with that token; if the 401 is stale, saving ends normally by returning to idle and reloading marks. Other rejections with a 4xx status show "mark not saved" near the corner button. On a 5xx status, timeout, or network error, the server may still have saved the mark, so it shows "save not confirmed; reload to check". In both cases it returns to idle, reloads the saved marks for the page, and retries nothing automatically.
 
 ### 7.8 Numbered marks
 
@@ -329,7 +330,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 - **Next number**: under the lock, `max(highest number among files in marks/, number stored in marks/.highest) + 1`. `marks/.highest` holds a single integer. If it is missing, only the files count. If it exists but is not a single positive integer, creating a mark fails with an error; nothing is guessed.
 - **Create order**: first write the new number to `.highest` (temporary file, `fsync`, rename), then write the mark file (`marks/.M-<n>.json.tmp`, `fsync`, rename to `marks/M-<n>.json`). If the process crashes between the two, that number is skipped. A gap is fine; reuse is not.
 - Temporary files left by a crash are ignored by readers and never deleted automatically. The next write to the same temporary path replaces it, under the lock.
-- **Delete**: under the lock, first check that `marks/M-<n>.json` exists; if not, return "not found" and change nothing. Then make sure `.highest` is at least the number of the mark being deleted (write it if needed, as in create order), then remove the file. This keeps the high-water mark even if `.highest` was missing. If `.highest` exists but is malformed, delete fails with an error, like create. After removal, the `marks/` directory is fsynced before deletion is confirmed. Deleting a missing mark returns "not found".
+- **Delete**: under the lock, first check that `marks/M-<n>.json` exists; if not, return "not found" and change nothing. Then make sure `.highest` is at least the number of the mark being deleted (write it if needed, as in create order), then remove the file. This keeps the high-water mark even if `.highest` was missing. If `.highest` exists but is malformed, delete fails with an error, like create. After removal, the `marks/` directory is fsynced before deletion is confirmed.
 - Every rename is followed by an `fsync` of the directory that holds the file, so the order also survives power loss.
 - Readers only treat files whose names match `M-<n>.json`, where `<n>` is a positive decimal integer without leading zeros, as marks; `.highest` and temporary files are ignored. The next-number scan uses the number in the file name, not the contents.
 - A file that disappears between listing the directory and reading it (a concurrent delete) is skipped. Only a file that exists but cannot be parsed is reported.
