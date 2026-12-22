@@ -6,9 +6,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
+	"net"
+	"net/http"
 	"os"
+	"time"
 
 	"github.com/vacuumware/gmark/internal/config"
+	"github.com/vacuumware/gmark/internal/httpapi"
+	"github.com/vacuumware/gmark/overlay"
 )
 
 const usage = `Usage:
@@ -51,7 +57,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			err = fmt.Errorf("cannot write the help: %v", werr)
 		}
 	case "serve":
-		err = withDataDir("serve", rest, func(dir string) error { return serve(dir, stdout) })
+		err = withDataDir("serve", rest, func(dir string) error { return serve(dir, stdout, stderr) })
 	case "link":
 		err = withDataDir("link", rest, func(dir string) error { return link(dir, stdout) })
 	case "mcp":
@@ -103,9 +109,22 @@ func withDataDir(name string, args []string, fn func(dataDir string) error) erro
 	return fn(dir)
 }
 
-// serve prepares the data directory. It never prints the token, so the
-// token stays out of service logs.
-func serve(dataDir string, stdout io.Writer) error {
+// serveHTTP serves h on ln until the server fails. Tests replace it so that
+// serve returns.
+var serveHTTP = func(ln net.Listener, h http.Handler) error {
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	return srv.Serve(ln)
+}
+
+// serve prepares the data directory and serves HTTP on the configured listen
+// address. It never prints the token, so the token stays out of service logs.
+func serve(dataDir string, stdout, stderr io.Writer) error {
 	cfg, err := config.Load(dataDir)
 	if err != nil {
 		return err
@@ -116,11 +135,20 @@ func serve(dataDir string, stdout io.Writer) error {
 	if _, err := config.EnsureToken(dataDir); err != nil {
 		return err
 	}
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("cannot listen on %s: %v", cfg.Listen, err)
+	}
+	defer ln.Close()
 	_, err = fmt.Fprintf(stdout, "gmark: data directory %s\n"+
 		"gmark: listen address %s\n"+
 		"gmark: run 'gmark link' to print the enable links\n", dataDir, cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("cannot write the start-up message: %v", err)
+	}
+	logger := log.New(stderr, "gmark: ", log.LstdFlags)
+	if err := serveHTTP(ln, httpapi.New(dataDir, cfg.Origins, overlay.Script, logger)); err != nil {
+		return fmt.Errorf("server stopped: %v", err)
 	}
 	return nil
 }

@@ -3,12 +3,17 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/vacuumware/gmark/internal/config"
+	"github.com/vacuumware/gmark/overlay"
 )
 
 const testConfig = `{
@@ -16,13 +21,44 @@ const testConfig = `{
   "origins": ["http://localhost:3000", "https://dev.example.ts.net"]
 }`
 
+// TestMain stops serve from blocking: by default the server returns at once.
+// Tests that need it replace serveHTTP themselves.
+func TestMain(m *testing.M) {
+	serveHTTP = func(net.Listener, http.Handler) error { return nil }
+	os.Exit(m.Run())
+}
+
+func stubServe(t *testing.T, fn func(net.Listener, http.Handler) error) {
+	t.Helper()
+	prev := serveHTTP
+	serveHTTP = fn
+	t.Cleanup(func() { serveHTTP = prev })
+}
+
+// newDataDir returns a data directory whose config listens on a free local port.
 func newDataDir(t *testing.T) string {
 	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	cfg := strings.Replace(testConfig, "127.0.0.1:7391", addr, 1)
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(testConfig), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+func listenAddr(t *testing.T, dir string) string {
+	t.Helper()
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg.Listen
 }
 
 func runCmd(args ...string) (code int, stdout, stderr string) {
@@ -33,9 +69,51 @@ func runCmd(args ...string) (code int, stdout, stderr string) {
 
 func TestServeStartupNeverPrintsToken(t *testing.T) {
 	dir := newDataDir(t)
+	addr := listenAddr(t, dir)
+	served := false
+	stubServe(t, func(ln net.Listener, h http.Handler) error {
+		served = true
+		if ln.Addr().String() != addr {
+			t.Errorf("listening on %s, want %s", ln.Addr(), addr)
+		}
+		go http.Serve(ln, h)
+		base := "http://" + addr
+
+		resp, err := http.Get(base + "/gmark.js")
+		if err != nil {
+			t.Fatal(err)
+		}
+		script, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(script, overlay.Script) {
+			t.Errorf("GET /gmark.js: status %d, body %q", resp.StatusCode, script)
+		}
+
+		tok, err := config.ReadToken(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodGet, base+"/marks?url=http%3A%2F%2Flocalhost%3A3000%2F", nil)
+		req.Header.Set("Origin", "http://localhost:3000")
+		req.Header.Set("X-Gmark-Token", tok)
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "[]" {
+			t.Errorf("GET /marks: status %d, body %q", resp.StatusCode, body)
+		}
+		return nil
+	})
+
 	code, out, errOut := runCmd("serve", "--data", dir)
 	if code != 0 {
 		t.Fatalf("exit %d, stderr: %s", code, errOut)
+	}
+	if !served {
+		t.Fatal("serve did not start the HTTP server")
 	}
 	tok, err := config.ReadToken(dir)
 	if err != nil {
@@ -44,7 +122,7 @@ func TestServeStartupNeverPrintsToken(t *testing.T) {
 	if strings.Contains(out, tok) || strings.Contains(errOut, tok) || strings.Contains(out, "#gmark=") {
 		t.Fatal("serve printed the token")
 	}
-	if !strings.Contains(out, "127.0.0.1:7391") || !strings.Contains(out, "gmark link") {
+	if !strings.Contains(out, addr) || !strings.Contains(out, "gmark link") {
 		t.Fatalf("serve output should name the listen address and gmark link:\n%s", out)
 	}
 	if info, err := os.Stat(filepath.Join(dir, "marks")); err != nil || !info.IsDir() {
@@ -57,6 +135,60 @@ func TestServeStartupNeverPrintsToken(t *testing.T) {
 	}
 	if again, _ := config.ReadToken(dir); again != tok {
 		t.Fatal("serve replaced an existing token")
+	}
+}
+
+func TestServeLogsTokenFileProblemsWithoutToken(t *testing.T) {
+	dir := newDataDir(t)
+	stubServe(t, func(ln net.Listener, h http.Handler) error {
+		tok, err := config.ReadToken(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A token file holding a broken token rejects the request and is logged.
+		broken := tok[:len(tok)-1]
+		if err := os.WriteFile(config.TokenPath(dir), []byte(broken+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/marks?url=x", nil)
+		req.Header.Set("Origin", "http://localhost:3000")
+		req.Header.Set("X-Gmark-Token", broken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("status %d, want 401", rec.Code)
+		}
+		return nil
+	})
+	code, out, errOut := runCmd("serve", "--data", dir)
+	if code != 0 {
+		t.Fatalf("exit %d, stderr: %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "token") {
+		t.Errorf("token file problem not logged to stderr: %q", errOut)
+	}
+	data, _ := os.ReadFile(config.TokenPath(dir))
+	if broken := strings.TrimSpace(string(data)); strings.Contains(out+errOut, broken) {
+		t.Error("serve output contains the token file contents")
+	}
+}
+
+func TestServeReportsListenAndServerErrors(t *testing.T) {
+	dir := newDataDir(t)
+	ln, err := net.Listen("tcp", listenAddr(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runCmd("serve", "--data", dir)
+	ln.Close()
+	if code != 1 || out != "" || !strings.Contains(errOut, "cannot listen") {
+		t.Fatalf("port in use: exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+
+	stubServe(t, func(net.Listener, http.Handler) error { return errors.New("boom") })
+	code, _, errOut = runCmd("serve", "--data", dir)
+	if code != 1 || !strings.Contains(errOut, "boom") {
+		t.Fatalf("server failure: exit %d, stderr %q", code, errOut)
 	}
 }
 

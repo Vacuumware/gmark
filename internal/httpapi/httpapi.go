@@ -1,0 +1,214 @@
+// Package httpapi serves the overlay script and the /marks endpoints, with
+// the origin and token checks in front of every mark request.
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+
+	"github.com/vacuumware/gmark/internal/config"
+	"github.com/vacuumware/gmark/internal/marks"
+)
+
+// MaxBodySize is the largest accepted POST /marks body, in bytes.
+const MaxBodySize = 64 << 10
+
+// TokenHeader is the request header that carries the token.
+const TokenHeader = "X-Gmark-Token"
+
+type handler struct {
+	dataDir string
+	origins map[string]bool
+	store   *marks.Store
+	script  []byte
+	log     *log.Logger
+}
+
+// New returns the HTTP handler for the data directory dataDir. Mark requests
+// are accepted only from the exact origins listed. script is served at
+// /gmark.js. The token file is read on every mark request, so a rotated
+// token takes effect without a restart.
+func New(dataDir string, origins []string, script []byte, logger *log.Logger) http.Handler {
+	allowed := make(map[string]bool, len(origins))
+	for _, o := range origins {
+		allowed[o] = true
+	}
+	return &handler{
+		dataDir: dataDir,
+		origins: allowed,
+		store:   marks.New(dataDir),
+		script:  script,
+		log:     logger,
+	}
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/gmark.js":
+		h.serveScript(w, r)
+	case "/marks":
+		h.serveMarks(w, r)
+	default:
+		writeError(w, http.StatusNotFound, "not found")
+	}
+}
+
+// serveScript needs no token: a <script> tag cannot send headers, and the
+// script holds no secrets.
+func (h *handler) serveScript(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write(h.script)
+}
+
+// serveMarks checks, in order: origin (403 without CORS headers), preflight
+// (204), token (401 with CORS headers, so the overlay can read the status),
+// then handles the request.
+func (h *handler) serveMarks(w http.ResponseWriter, r *http.Request) {
+	origins := r.Header.Values("Origin")
+	if len(origins) != 1 || !h.origins[origins[0]] {
+		writeError(w, http.StatusForbidden, "origin not allowed")
+		return
+	}
+	hdr := w.Header()
+	hdr.Set("Access-Control-Allow-Origin", origins[0])
+	hdr.Add("Vary", "Origin")
+	hdr.Set("Access-Control-Allow-Methods", "GET, POST")
+	hdr.Set("Access-Control-Allow-Headers", TokenHeader+", Content-Type")
+
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	token, ok := h.checkToken(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "missing or wrong token")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		h.listMarks(w, r)
+	case http.MethodPost:
+		h.createMark(w, r, token)
+	default:
+		hdr.Set("Allow", "GET, POST, OPTIONS")
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+// checkToken reads the current token from the token file and compares it
+// with the request header in constant time. It returns the current token.
+// A missing or invalid token file rejects every request.
+func (h *handler) checkToken(r *http.Request) (string, bool) {
+	current, err := config.ReadToken(h.dataDir)
+	if err != nil {
+		// ReadToken errors never include the token value.
+		h.log.Printf("rejecting mark request: %v", err)
+		return "", false
+	}
+	sent := r.Header.Get(TokenHeader)
+	if sent == "" || !config.TokenEqual(sent, current) {
+		return "", false
+	}
+	return current, true
+}
+
+func (h *handler) createMark(w http.ResponseWriter, r *http.Request, token string) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodySize))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "body is larger than 64 KiB")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "cannot read body")
+		return
+	}
+	m, err := marks.Decode(body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if containsToken(body, token) {
+		writeError(w, http.StatusBadRequest, "body must not contain the gmark token")
+		return
+	}
+	saved, err := h.store.Create(*m)
+	if err != nil {
+		h.log.Printf("cannot save mark: %v", err)
+		writeError(w, http.StatusInternalServerError, "cannot save mark")
+		return
+	}
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+func (h *handler) listMarks(w http.ResponseWriter, r *http.Request) {
+	url := r.URL.Query().Get("url")
+	if url == "" {
+		writeError(w, http.StatusBadRequest, `"url" query parameter is required`)
+		return
+	}
+	list, err := h.store.List(url)
+	if err != nil {
+		h.log.Printf("cannot list marks: %v", err)
+		writeError(w, http.StatusInternalServerError, "cannot list marks")
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+// containsToken reports whether any string in the JSON body, after decoding
+// escapes, contains token. body must already be valid JSON.
+func containsToken(body []byte, token string) bool {
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return true
+	}
+	var walk func(any) bool
+	walk = func(v any) bool {
+		switch v := v.(type) {
+		case string:
+			return strings.Contains(v, token)
+		case []any:
+			for _, item := range v {
+				if walk(item) {
+					return true
+				}
+			}
+		case map[string]any:
+			for k, item := range v {
+				if strings.Contains(k, token) || walk(item) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(v)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		status = http.StatusInternalServerError
+		data = []byte(`{"error":"cannot encode response"}`)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(append(data, '\n'))
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
