@@ -10,7 +10,7 @@ gmark is a minimal, MIT-licensed, free and open-source tool for pointing at thin
 - **Development only, gone before release.** The overlay is one plain JavaScript file, loaded by one external `<script>` tag on development builds and dropped before release. No build step, no dependencies, no TypeScript, no WebAssembly.
 - **Enough context for an agent.** Each mark gets an ID and records enough about the page, the selected element or drawn box, and the browser and screen to help an agent find that place in the code.
 - **Plain files, small server, zero lock-in.** One small Go server serves the script and stores each mark as a plain file. The reviewed site only includes the script from that server. Marks can be read, copied, backed up, or deleted with ordinary tools.
-- **Simple, explicit, reasonably secure.** The server prints a link containing a secret token; opening it enables the overlay. Only listed site origins are accepted, and the token can be rotated. For now, gmark is reachable over Tailscale only, not the public internet.
+- **Simple, explicit, reasonably secure.** The server prints a link containing a secret token; opening it enables the overlay. Only listed site origins are accepted, and the token can be rotated. For now, gmark is meant to be used over Tailscale only, not on the public internet.
 - **Agents pick up marks their own way.** A configurable command can run when a new mark arrives, to alert an agent or do anything else. A small MCP server lets an agent list, read, and delete marks.
 - **Nothing hidden.** Behaviour is explicit and visible. gmark does only what you asked or configured, and never acts on its own behind your back.
 
