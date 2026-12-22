@@ -74,6 +74,7 @@ Default: `$XDG_DATA_HOME/gmark`, else `~/.local/share/gmark/`. `--data <dir>` ov
 - `listen`: required. Address and port to listen on. The owner sets the Tailscale IP so the server is not reachable from other networks. gmark does not enforce this.
 - `origins`: required, at least one. Exact origins of reviewed sites, each `scheme://host[:port]`, no path, no trailing slash. Enable links are printed for these origins (§5.1).
 - `notify`: optional. `command` is an argument list; the first item is the program. `timeout` is a Go duration, default `10s`.
+- `require_token`: optional, `true` or `false`; default `true`. Any other value (such as `"false"` or `null`) is an error. See §5.6.
 - Unknown fields are an error. Missing or invalid config stops `gmark serve` with a plain error message.
 - Config is read once at start. Changing it requires a restart. The token lives in its own file and is re-read on every request (§5.4).
 
@@ -197,14 +198,27 @@ Every request to `/marks` sends the header `X-Gmark-Token: <token>`. The token i
 - If the token file is missing, unreadable, empty, or not a 43-character base64url value during a request, the request is rejected with `401` (fail closed), and the error is logged without any token value.
 - Never log the token, and never write it to mark files.
 
+### 5.6 Without the token (`"require_token": false`)
+
+The token is required by default. Only when the owner explicitly sets `"require_token": false` in `config.json`:
+- The token check (§5.5, §6.4 step 3) is skipped. A token sent by the overlay is ignored, and no request gets `401`.
+- The overlay turns on by itself on the listed origins, without the enable link (§5.2 step 2), and sends no token. An enable link is still taken out of the address bar.
+- The origin allowlist still applies to every `/marks` request (§6.4 step 1).
+- The token file is still created and kept. `POST /marks` still rejects a body that contains the token; if the token file exists but is unreadable or invalid, `POST /marks` returns `500` and saves nothing.
+- `serve` says that listed origins need no token.
+
+See the README section "Using gmark without the token".
+
 ## 6. HTTP Endpoints
 
 | Method | Path | Token | Purpose |
 |---|---|---|---|
 | GET | `/gmark.js` | no | The overlay script. |
-| POST | `/marks` | yes | Save a new mark. |
-| GET | `/marks?url=<page url>` | yes | List saved marks for one page URL. |
+| POST | `/marks` | yes* | Save a new mark. |
+| GET | `/marks?url=<page url>` | yes* | List saved marks for one page URL. |
 | OPTIONS | `/marks` | no | CORS preflight. |
+
+\* Not with `"require_token": false` (§5.6). The origin check applies in both modes.
 
 No other endpoints. Unknown paths return 404. Other methods on `/marks` return 405 after the origin and token checks.
 
@@ -236,7 +250,7 @@ No other endpoints. Unknown paths return 404. Other methods on `/marks` return 4
 
 1. `Origin` header missing or not in `origins`: `403`, no CORS headers.
 2. Preflight (`OPTIONS`): `204` with CORS headers.
-3. Token missing or wrong: `401` with CORS headers, so the overlay can read the status and turn itself off.
+3. Token missing or wrong: `401` with CORS headers, so the overlay can read the status and turn itself off. Skipped with `"require_token": false` (§5.6).
 4. Handle the request.
 
 CORS headers on allowed origins:
@@ -268,6 +282,8 @@ If the reviewed site is served over HTTPS, the browser blocks loading `http://` 
  armed ──(tap/click element, or drag box)──► saving ──(saved, or failed)──► idle
  any ──(server returns 401)──► off
 ```
+
+With `"require_token": false`, the overlay starts in idle on the listed origins, and the server never returns 401 (§5.6).
 
 - **off**: nothing is drawn.
 - **idle**: the small corner button is shown in the bottom-right corner, and saved marks are drawn. The page works normally.
@@ -376,6 +392,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 - Notify: runs once per new mark with the ID argument and environment variables; not run through a shell; timeout kills it; failure does not affect the mark.
 - MCP: initialize, list tools, `list_marks`, `get_mark`, `delete_mark`, not-found errors.
 - `GET /gmark.js` returns the embedded overlay.
+- `"require_token": false`: config accepts only `true` or `false`; `/marks` works without a token; unlisted or missing origins still get 403; a body containing the token is still rejected; an unreadable or invalid token file rejects `POST /marks`; the served script turns on without the enable link.
 
 ### 12.2 Overlay browser tests
 
@@ -391,6 +408,7 @@ Use Playwright (Apache-2.0) as a development-only test tool, run with Node. It i
 - Requests carry `X-Gmark-Token` and never put the token in a URL.
 - A 401 turns the overlay off and clears the stored token; a late 401 for an old token does not clear a newer stored token (two tabs, rotation).
 - Deleted marks disappear after reload.
+- With `"require_token": false`: the overlay turns on without the enable link and sends no token; an old stored token is ignored and kept; an enable link is still taken out of the address bar.
 
 ### 12.3 Manual check
 
