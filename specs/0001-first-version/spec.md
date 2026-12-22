@@ -30,7 +30,7 @@ Constraints:
 
 ```text
 go.mod                 module github.com/vacuumware/gmark
-cmd/gmark/main.go      CLI entry: serve, mcp, token rotate, help
+cmd/gmark/main.go      CLI entry: serve, link, mcp, token rotate, help
 internal/config/       config file and data dir paths
 internal/marks/        mark store: IDs, read, list, write, delete, locking
 internal/httpapi/      HTTP endpoints, token and origin checks, CORS
@@ -53,6 +53,7 @@ Default: `$XDG_DATA_HOME/gmark`, else `~/.local/share/gmark/`. `--data <dir>` ov
 ├── token              current secret token, one line, file mode 0600
 ├── marks.lock         flock file serializing mark writes and deletes
 └── marks/
+    ├── .highest       highest mark number ever used
     ├── M-1.json
     └── M-2.json
 ```
@@ -148,7 +149,8 @@ gmark token rotate [--data <dir>]   replace the token with a new one
 gmark help
 ```
 
-- `serve` creates the data directory and `marks/` if missing. If `token` is missing, it creates one (§5.1) and prints the enable links once, because a new owner needs them. On later starts it prints only the listen address and tells the owner to run `gmark link`. This keeps the token out of service logs (AGENTS.md: never log the token).
+- `serve` creates the data directory and `marks/` if missing. If `token` is missing, it creates one (§5.1). `serve` never prints the token or enable links; it prints the listen address and tells the owner to run `gmark link`. This keeps the token out of service logs (AGENTS.md: never log the token).
+- `link` and `token rotate` need a valid `config.json`. `link` creates the data directory and the token if they are missing.
 - Exit code 0 on success, 1 on error, 2 on usage error. Errors go to stderr in plain English.
 
 ## 5. Token and Enable Link
@@ -169,7 +171,7 @@ When the overlay loads:
 2. If a token is stored, the overlay turns on and loads saved marks (§6.3). Otherwise it does nothing and adds nothing to the page.
 3. The overlay finds the gmark server from the address it was loaded from: it reads `document.currentScript.src` while the script first runs, and uses that URL's origin as the server base URL. The script is served unchanged.
 4. The overlay waits for `DOMContentLoaded` before adding its host element, because the script may run in `<head>` before `<body>` exists.
-5. If the server later rejects the token (§6.4, status 401), the overlay deletes the stored token, removes its own elements, and shows nothing more.
+5. If the server later rejects the token (§6.4, status 401), the overlay deletes the stored token only if it is still the same value that was rejected (another tab may have saved a new token after rotation), removes its own elements, and shows nothing more.
 
 `localStorage` is per site origin, so enabling one site does not enable another.
 
@@ -197,7 +199,7 @@ Every request to `/marks` sends the header `X-Gmark-Token: <token>`. The token i
 | GET | `/marks?url=<page url>` | yes | List saved marks for one page URL. |
 | OPTIONS | `/marks` | no | CORS preflight. |
 
-No other endpoints. Unknown paths return 404.
+No other endpoints. Unknown paths return 404. Other methods on `/marks` return 405 after the origin and token checks.
 
 ### 6.1 `GET /gmark.js`
 
@@ -212,7 +214,7 @@ No other endpoints. Unknown paths return 404.
 - Element mark: `element` is required, with `selector`, `tag`, `text`, `html`, `html_truncated`, and `rect`. `box` must be absent.
 - Box mark: `box` is required, with `rect`, `elements` (may be empty; each item needs `selector`, `tag`, `text`, `rect`), and `elements_truncated`. `element` must be absent.
 - Rectangles need numeric `x`, `y`, `width`, and `height`, with `width` and `height` zero or more. Sizes (viewport, screen) must be greater than zero.
-- Length limits from §3.3 (`text` 200, `html` 2000, `box.elements` 20) are enforced; longer values are rejected.
+- Length limits from §3.3 (`text` 200, `html` 2000, `box.elements` 20) are enforced; longer values are rejected. Character limits count Unicode code points on both sides: the overlay truncates by code points (for example with `Array.from`), and the server counts with `utf8.RuneCountInString`.
 - If any string in the decoded body contains the current token, the request is rejected, so the token can never be stored in a mark.
 - The server sets `schema_version`, `id`, `number`, and `created_at`. A body that includes any of these is rejected as an unknown field.
 - Success: `201` with the saved mark as JSON.
@@ -246,6 +248,7 @@ If the reviewed site is served over HTTPS, the browser blocks loading `http://` 
 
 - The overlay adds one host element to `<body>` and attaches an open shadow root. All overlay UI (capture layer, corner button, marks, drag rectangle) lives inside it, with its own CSS, so page styles do not affect it and it does not style the page.
 - The host element is `position: fixed; inset: 0; pointer-events: none;` with a very high `z-index`, so it covers the viewport without blocking anything.
+- Known limits: content in the browser's top layer (a modal `<dialog>`, a popover, fullscreen) is drawn above any `z-index`, and a modal dialog makes the rest of the page inert, so the overlay cannot be used while such UI is open. Page elements with `pointer-events: none` cannot be selected by tap; they can still be inside a drawn box.
 - Text from the server or the page (numbers, messages) is written with `textContent`, never `innerHTML`.
 - The overlay never changes the page's own elements, styles, or event handling.
 
@@ -269,9 +272,9 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 ### 7.3 Input handling
 
 - Pointer events (`pointerdown`, `pointermove`, `pointerup`, `pointercancel`) cover touch, mouse, and pen.
-- **Capture layer**: while armed or saving, the shadow root shows one transparent layer covering the viewport, with `pointer-events: auto`, `touch-action: none`, and `user-select: none`. Because the layer is the touch target, the browser does not scroll the page or any nested scroll container, and the page receives no pointer, mouse, touch, or click events. In idle state the layer is not shown, so the page works normally. No page style is changed.
+- **Capture layer**: while armed or saving, the shadow root shows one transparent layer covering the viewport, with `pointer-events: auto`, `touch-action: none`, and `user-select: none`. Because the layer is the touch target, the browser does not scroll the page or any nested scroll container, and page elements are never the target of the pointer, mouse, touch, or click events. The layer calls `stopPropagation` on its pointer, mouse, touch, and click events, so page listeners on `document` or `body` in the bubble phase do not see them either. Page listeners registered on `window` or `document` in the capture phase still see these events; that is a known limit, acceptable for a development-only tool. In idle state the layer is not shown, so the page works normally. No page style is changed.
 - The layer listens to pointer events on itself and calls `setPointerCapture` on `pointerdown`, so the drag continues even if the pointer leaves the viewport.
-- To find what is under a point, the overlay hides the capture layer for that one call, uses `document.elementsFromPoint(x, y)`, and shows the layer again.
+- To find what is under a point, the overlay uses `document.elementsFromPoint(x, y)`. Elements inside the overlay's shadow root are reported as the overlay host, which is skipped.
 - The corner button sits above the capture layer and handles its own pointer events (`pointer-events: auto`).
 - Multi-touch: only the first pointer is tracked; other pointers are ignored until it ends.
 - `pointercancel` (for example the browser takes over the gesture) cancels the gesture and stays armed.
@@ -309,7 +312,8 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
   - Box mark: an outline of the stored rectangle, plus a number badge at its top-left corner.
 - The number shown is `number`.
 - Marks use `pointer-events: none`, so they never block taps, clicks, scrolling, or drawing.
-- Element marks follow their element: on scroll and resize, and about four times per second while the overlay is on, it reads each marked element's current position and moves the outline if it changed. This catches layout changes that move an element without scrolling or resizing, such as an expanding section. The check only reads positions and changes nothing on the page.
+- Both kinds of marks are positioned in document coordinates and drawn inside the fixed host, so both are redrawn on scroll and resize.
+- Element marks also follow their element: about four times per second while the overlay is on, it reads each marked element's current position and moves the outline if it changed. This catches layout changes that move an element without scrolling or resizing, such as an expanding section. The check only reads positions and changes nothing on the page.
 - On load, and after saving, the overlay shows marks for the current URL from `GET /marks?url=...`. Marks deleted through MCP disappear on the next page load.
 - Client-side route changes without a page load are not tracked in this version; marks for the new URL appear after reload.
 
@@ -319,7 +323,9 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 - **Next number**: under the lock, `max(highest number among files in marks/, number stored in marks/.highest) + 1`. `marks/.highest` holds a single integer. If it is missing, only the files count. If it exists but is not a single positive integer, creating a mark fails with an error; nothing is guessed.
 - **Create order**: first write the new number to `.highest` (temporary file, `fsync`, rename), then write the mark file (`marks/.M-<n>.json.tmp`, `fsync`, rename to `marks/M-<n>.json`). If the process crashes between the two, that number is skipped. A gap is fine; reuse is not.
 - Temporary files left by a crash are ignored by readers and never deleted automatically. The next write to the same temporary path replaces it, under the lock.
-- **Delete**: remove the file. Deleting a missing mark returns "not found".
+- **Delete**: under the lock, first make sure `.highest` is at least the number of the mark being deleted (write it if needed, as in create order), then remove the file. This keeps the high-water mark even if `.highest` was missing. Deleting a missing mark returns "not found".
+- Every rename is followed by an `fsync` of the directory that holds the file, so the order also survives power loss.
+- Readers only treat files whose names match `M-<n>.json` as marks; `.highest` and temporary files are ignored.
 - The HTTP server and `gmark mcp` are separate processes that share the same files, so the file lock is what serializes them.
 - One data path: HTTP handlers and MCP tools call the same `internal/marks` functions.
 
@@ -355,7 +361,9 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 - Origin checks: listed origin allowed; unlisted or missing origin gets 403 without CORS headers; preflight returns the right CORS headers.
 - `POST /marks`: valid element and box marks are saved with server-set fields; unknown fields, wrong kind, missing `element` or `box`, missing nested fields, invalid rectangles, over-long text, and oversized body are rejected; a body containing the token in any string is rejected.
 - `GET /marks`: filters by exact URL, ordered by number; 401 without token.
-- Store: IDs increase and are never reused after delete; concurrent creates from several goroutines and a second process get distinct numbers; leftover temp files are ignored and not deleted; a crash simulated between writing `.highest` and the mark file leaves a gap, and after deleting the previous mark the next number is not reused; a malformed `.highest` makes create fail.
+- Text limits count Unicode code points: a mark with non-ASCII text at the limit is accepted.
+- `serve` never prints the token; `link` prints the enable links.
+- Store: IDs increase and are never reused after delete; concurrent creates from several goroutines and a second process get distinct numbers; leftover temp files are ignored and not deleted; a crash simulated between writing `.highest` and the mark file leaves a gap, and after deleting the previous mark the next number is not reused; a malformed `.highest` makes create fail; deleting the highest mark when `.highest` is missing does not allow its number to be reused.
 - Notify: runs once per new mark with the ID argument and environment variables; not run through a shell; timeout kills it; failure does not affect the mark.
 - MCP: initialize, list tools, `list_marks`, `get_mark`, `delete_mark`, not-found errors.
 - `GET /gmark.js` returns the embedded overlay.
@@ -372,7 +380,7 @@ Use Playwright (Apache-2.0) as a development-only test tool, run with Node. It i
 - The corner button is hidden while the pointer is down; tapping it while armed cancels.
 - Numbered marks are drawn and do not block clicks or taps on the page beneath them.
 - Requests carry `X-Gmark-Token` and never put the token in a URL.
-- A 401 turns the overlay off and clears the stored token.
+- A 401 turns the overlay off and clears the stored token; a late 401 for an old token does not clear a newer stored token (two tabs, rotation).
 - Deleted marks disappear after reload.
 
 ### 12.3 Manual check
