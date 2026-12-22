@@ -502,9 +502,17 @@ func TestPostRejectsBodyContainingToken(t *testing.T) {
 	s := newTestServer(t)
 	tok := s.token
 	elem := func(fn func(m map[string]any)) string { return edit(t, elementBody, fn) }
-	escaped := strings.Replace(elementBody, `"title": "Pricing"`, `"title": "\u00`+hexByte(tok[0])+tok[1:]+`"`, 1)
-	if strings.Contains(escaped, tok) || !strings.Contains(escaped, tok[1:]) {
+	// Escaping a middle character splits the raw token at a backslash, which is
+	// not a base64url character, so the raw body can never contain the token.
+	mid := len(tok) / 2
+	escapedTitle := tok[:mid] + `\u00` + hexByte(tok[mid]) + tok[mid+1:]
+	escaped := strings.Replace(elementBody, `"title": "Pricing"`, `"title": "`+escapedTitle+`"`, 1)
+	if strings.Contains(escaped, tok) || !strings.Contains(escaped, escapedTitle) {
 		t.Fatal("escaped body should hold the token only in escaped form")
+	}
+	var decoded struct{ Title string }
+	if err := json.Unmarshal([]byte(escaped), &decoded); err != nil || decoded.Title != tok {
+		t.Fatalf("escaped title should decode to the token: err %v", err)
 	}
 	cases := []struct{ name, body string }{
 		{"title", elem(func(m map[string]any) { m["title"] = "see " + tok })},
