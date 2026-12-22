@@ -1,0 +1,12 @@
+{
+  "name": "gmark-browser-tests",
+  "private": true,
+  "description": "Browser tests for the gmark overlay. Test tool only; not part of gmark.",
+  "license": "MIT",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}
