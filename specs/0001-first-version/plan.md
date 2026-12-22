@@ -15,7 +15,7 @@ Build plan for `specs/0001-first-version/spec.md`. Read `VISION.md`, `AGENTS.md`
 - **Packages**: `cmd/gmark`, `internal/config`, `go.mod`.
 - **Spec**: §2, §3.1, §3.2, §4, §5.1, §5.4, §5.5.
 - **Work**: strict `config.json` loading; data directory paths; token creation with `os.Link`, rotation, validation of stored tokens; commands `serve` (start-up only, no listener yet), `link`, `token rotate`, `help`; exit codes.
-- **Tests**: valid and invalid config; missing config names the path; token mode 0600; concurrent first creation agrees; rotation changes the token; `serve` never prints the token; `link` prints one link per origin.
+- **Tests**: valid and invalid config; missing config names the path; token mode 0600; concurrent first creation agrees; rotation changes the token; `serve` never prints the token; `link` prints one link per origin; `token rotate` is atomic and prints the new links.
 - **Exit**: commands work on a temp data directory; suite green.
 
 ## Milestone 2 — Mark store
@@ -48,7 +48,7 @@ Build plan for `specs/0001-first-version/spec.md`. Read `VISION.md`, `AGENTS.md`
 - **File**: `overlay/gmark.js`.
 - **Spec**: §3.3, §3.4, §5.2, §5.3, §7.
 - **Work**: enable fragment on load and `hashchange`; server base URL from `document.currentScript.src`; shadow-root host under `<html>`; corner button and states; capture layer; tap versus drag; selectors; box contents; saving with timeout and feedback; numbered marks and repositioning; 401 handling.
-- **Tests**: §12.2 browser tests with Playwright in Chromium, touch emulation (CDP touch drags) and mouse. Playwright and Chromium must be installed on the test machine first; they are not installed on the droplet today. Installing them changes the machine, so it needs HC's approval first. The browser-test harness lives in a test-only directory (`tests/browser/`, with its own `package.json`), separate from the shipped overlay.
+- **Tests**: §12.2 browser tests with Playwright in Chromium, touch emulation (CDP touch drags) and mouse. Playwright and Chromium must be installed on the test machine first; they are not installed on the droplet today. Installing them changes the machine, so it needs HC's approval first. The browser-test harness lives in a test-only directory (`tests/browser/`, with its own `package.json`), separate from the shipped overlay, and `node_modules` is ignored by Git and kept out of the Go checks. In M5, the "deleted marks disappear after reload" test deletes the mark by removing its file; the MCP path is tested in M6.
 - **Exit**: browser tests green; marks saved as specified files.
 
 ## Milestone 6 — MCP and end-to-end
