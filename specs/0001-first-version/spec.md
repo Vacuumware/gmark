@@ -159,7 +159,7 @@ gmark help
 
 - 32 random bytes from `crypto/rand`, encoded as unpadded base64url (43 characters).
 - Stored in `<data>/token` with mode 0600.
-- **First creation**: `serve` and `link` create a missing token the same way. The new token is written completely to a temporary file, then fsynced, then published with `os.Link` to `token`, which fails if `token` already exists. If it exists, the temporary file is dropped and the existing token is read. So two processes starting at once end up with the same token, and no reader sees a partial token. After publishing or rotating, the data directory is fsynced.
+- **First creation**: `serve` and `link` create a missing token the same way. The new token is written completely to a temporary file (mode 0600, as `os.CreateTemp` creates it), then fsynced, then published with `os.Link` to `token`, which fails if `token` already exists. The temporary file is removed afterwards, whether the link succeeded or not. If `token` already exists, the existing token is read. So two processes starting at once end up with the same token, and no reader sees a partial token. After publishing or rotating, the data directory is fsynced.
 - **Rotation** writes a new token to a temporary file, fsyncs it, and renames it over `token`.
 - `gmark link` prints one enable link per configured origin:
   `<origin>/#gmark=<token>`
@@ -173,7 +173,7 @@ When the overlay loads, and again whenever a `hashchange` event fires (opening t
 2. If a token is stored, the overlay turns on and loads saved marks (§6.3). Otherwise it does nothing and adds nothing to the page.
 3. The overlay finds the gmark server from the address it was loaded from: it reads `document.currentScript.src` while the script first runs, and uses that URL's origin as the server base URL. The script is served unchanged.
 4. The overlay adds its host element once the document is parsed: immediately if `document.readyState` is not `loading`, otherwise on `DOMContentLoaded`. This also works when the script is `async` or injected after parsing.
-5. If the server later rejects the token (§6.4, status 401), the overlay deletes the stored token only if it is still the same value that was rejected (another tab may have saved a new token after rotation), removes its own elements, and shows nothing more.
+5. If the server later rejects the token (§6.4, status 401), the overlay acts only if the token it sent is still the token it is using and still the stored value (another tab, or the same tab through a new enable fragment, may have saved a new token after rotation). Then it deletes the stored token, removes its own elements, and shows nothing more. A late 401 for an older token is ignored.
 
 `localStorage` is per site origin, so enabling one site does not enable another.
 
@@ -267,7 +267,7 @@ If the reviewed site is served over HTTPS, the browser blocks loading `http://` 
 
 - **off**: nothing is drawn.
 - **idle**: the small corner button is shown in the bottom-right corner, and saved marks are drawn. The page works normally.
-- **armed**: the next tap/click or drag creates a mark. The corner button stays visible and looks active (for example filled), so tapping it again cancels. There is no separate cancel control. `Escape` also cancels.
+- **armed**: the next tap/click or drag creates a mark. The corner button stays visible and looks active (for example filled), so tapping it again cancels. There is no separate cancel control. `Escape` also cancels: while armed, the overlay listens for `keydown` on `window` in the capture phase, and on `Escape` it cancels and calls `stopPropagation`, so the page does not react to that key.
 - While the pointer is down during a selection or drag, the corner button is hidden.
 
 The owner asked that controls hide while selecting or drawing. Keeping the button visible while armed, and hiding it only while the pointer is down, gives a visible way to cancel on a phone without adding a second control. This is an open judgment call (§11).
@@ -287,7 +287,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 - On `pointerdown` on the capture layer in armed state, record the start point.
 - If the pointer moves less than 10 CSS pixels from the start before `pointerup`, it is a **tap/click**: select the element at the start point.
 - If it moves 10 CSS pixels or more, it is a **drag**: the box is the rectangle between the start point and the release point. While dragging, draw the rectangle outline.
-- A drag that ends with a box smaller than 10 by 10 CSS pixels is treated as a tap at the start point.
+- A drag that ends with a box whose width and height are both less than 10 CSS pixels is treated as a tap at the start point. A thin but long box stays a box.
 
 ### 7.5 Element under a point
 
@@ -306,7 +306,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 
 - The overlay sends `POST /marks` with a 10 second timeout (`AbortController`) and enters **saving**: the capture layer stays, so the page does not react, and new gestures and the corner button are ignored until the request ends.
 - On success, it draws the new numbered mark, returns to idle, and shows the corner button.
-- On timeout, network error, or other failure, it shows a short message near the corner button ("mark not saved") and returns to idle. Nothing is retried automatically.
+- On a rejection from the server (4xx or 5xx), it shows "mark not saved" near the corner button. On timeout or network error, the server may still have saved the mark, so it shows "save not confirmed; reload to check". In both cases it returns to idle, reloads the saved marks for the page, and retries nothing automatically.
 
 ### 7.8 Numbered marks
 
@@ -328,7 +328,8 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 - Temporary files left by a crash are ignored by readers and never deleted automatically. The next write to the same temporary path replaces it, under the lock.
 - **Delete**: under the lock, first make sure `.highest` is at least the number of the mark being deleted (write it if needed, as in create order), then remove the file. This keeps the high-water mark even if `.highest` was missing. If `.highest` exists but is malformed, delete fails with an error, like create. After removal, the `marks/` directory is fsynced before deletion is confirmed. Deleting a missing mark returns "not found".
 - Every rename is followed by an `fsync` of the directory that holds the file, so the order also survives power loss.
-- Readers only treat files whose names match `M-<n>.json` as marks; `.highest` and temporary files are ignored. The next-number scan uses the number in the file name, not the contents.
+- Readers only treat files whose names match `M-<n>.json`, where `<n>` is a positive decimal integer without leading zeros, as marks; `.highest` and temporary files are ignored. The next-number scan uses the number in the file name, not the contents.
+- A file that disappears between listing the directory and reading it (a concurrent delete) is skipped. Only a file that exists but cannot be parsed is reported.
 - If an `M-<n>.json` file cannot be parsed (for example after a hand edit), list and get report an error naming that file instead of silently skipping it, so the owner can see and fix it.
 - The HTTP server and `gmark mcp` are separate processes that share the same files, so the file lock is what serializes them.
 - One data path: HTTP handlers and MCP tools call the same `internal/marks` functions.
