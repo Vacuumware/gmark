@@ -9,7 +9,7 @@ Build the first working version of gmark: a small, self-hosted tool that lets yo
 - **Agent**: any agent the owner chats with. It learns about new marks through the notify command and reads or deletes marks through MCP.
 
 The loop:
-1. The owner opens the enable link printed by the server, which turns on the overlay in that browser.
+1. The owner opens the enable link printed by `gmark link`, which turns on the overlay in that browser.
 2. The owner taps the corner button, then taps an element or drags a box.
 3. gmark saves the mark and runs the notify command.
 4. The agent asks: "You just marked M-7, what do you want done there?"
