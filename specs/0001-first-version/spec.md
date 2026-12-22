@@ -304,7 +304,7 @@ The owner asked that controls hide while selecting or drawing. Keeping the butto
 ## 8. Storage, IDs, and Concurrency
 
 - All writes and deletes of marks take an exclusive `flock` on `marks.lock`. Reads do not need the lock because files are replaced atomically.
-- **Next number**: largest existing number in `marks/` (including none = 0) plus 1, computed under the lock. To avoid reusing numbers of deleted marks, the store also keeps the highest number ever used in `marks/.next`? No: instead, the next number is `max(highest number in marks/, number stored in marks/.highest) + 1`, and `.highest` is updated on every create. `.highest` holds a single integer.
+- **Next number**: under the lock, `max(highest number among files in marks/, number stored in marks/.highest) + 1`. `marks/.highest` holds a single integer and is updated on every create, so numbers of deleted marks are never reused. If `.highest` is missing, only the files count.
 - **Write**: write to `marks/.M-<n>.json.tmp`, `fsync`, then rename to `marks/M-<n>.json`. Temporary files left by a crash are ignored by readers and removed at the next `gmark serve` start; this cleanup is logged.
 - **Delete**: remove the file. Deleting a missing mark returns "not found".
 - The HTTP server and `gmark mcp` are separate processes that share the same files, so the file lock is what serializes them.
