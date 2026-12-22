@@ -14,6 +14,7 @@ import (
 
 	"github.com/vacuumware/gmark/internal/config"
 	"github.com/vacuumware/gmark/internal/httpapi"
+	"github.com/vacuumware/gmark/internal/mcp"
 	"github.com/vacuumware/gmark/internal/notify"
 	"github.com/vacuumware/gmark/overlay"
 )
@@ -38,10 +39,10 @@ const (
 var errUsage = errors.New("usage error")
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return exitUsage
@@ -62,9 +63,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "link":
 		err = withDataDir("link", rest, func(dir string) error { return link(dir, stdout) })
 	case "mcp":
-		err = withDataDir("mcp", rest, func(string) error {
-			return errors.New("gmark mcp is not implemented yet")
-		})
+		// mcp needs no config.json: it only reads and deletes marks in the data directory.
+		err = withDataDir("mcp", rest, func(dir string) error { return mcp.New(dir).Serve(stdin, stdout) })
 	case "token":
 		if len(rest) == 0 || rest[0] != "rotate" {
 			err = usageErrorf("expected 'gmark token rotate'")

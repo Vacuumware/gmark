@@ -1,0 +1,392 @@
+// Package mcp offers the mark tools to agents as an MCP server over stdio:
+// newline-delimited JSON-RPC 2.0 messages, one per line.
+package mcp
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"runtime/debug"
+	"slices"
+
+	"github.com/vacuumware/gmark/internal/marks"
+)
+
+// ProtocolVersion is the MCP version offered when the client asks for one
+// this server does not support.
+const ProtocolVersion = "2025-06-18"
+
+// supportedVersions differ only in features gmark does not use, so the same
+// replies are valid for all of them. 2025-03-26 is left out because it requires
+// accepting JSON-RPC batches, which this server rejects.
+var supportedVersions = map[string]bool{
+	"2025-06-18": true,
+	"2024-11-05": true,
+}
+
+// JSON-RPC error codes.
+const (
+	codeParseError     = -32700
+	codeInvalidRequest = -32600
+	codeMethodNotFound = -32601
+	codeInvalidParams  = -32602
+)
+
+const idPattern = "^M-[1-9][0-9]*$"
+
+type request struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+	Result  json.RawMessage `json:"result"`
+	Error   json.RawMessage `json:"error"`
+}
+
+type response struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type content struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type toolResult struct {
+	Content []content `json:"content"`
+	IsError bool      `json:"isError"`
+}
+
+type tool struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+// idInput is the input schema of the tools that take one mark ID.
+var idInput = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"id": map[string]any{
+			"type":        "string",
+			"pattern":     idPattern,
+			"description": "Mark ID, such as M-7.",
+		},
+	},
+	"required":             []string{"id"},
+	"additionalProperties": false,
+}
+
+var tools = []tool{
+	{
+		Name:        "list_marks",
+		Description: "List saved gmark marks, ordered by number. With url, list only the marks whose page URL equals it exactly.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url": map[string]any{
+					"type":        "string",
+					"description": "Page URL without fragment, such as http://localhost:3000/pricing?plan=pro.",
+				},
+			},
+			"additionalProperties": false,
+		},
+	},
+	{
+		Name:        "get_mark",
+		Description: "Get one gmark mark by ID: page, element or box, viewport, screen, and browser details.",
+		InputSchema: idInput,
+	},
+	{
+		Name:        "delete_mark",
+		Description: "Delete one gmark mark by ID. Its number is never reused.",
+		InputSchema: idInput,
+	},
+}
+
+// Server answers MCP requests using the mark store of one data directory.
+type Server struct {
+	store *marks.Store
+}
+
+// New returns a server for the data directory dataDir. It needs no token:
+// the agent starts it as a local process, so the operating system user
+// limits access.
+func New(dataDir string) *Server {
+	return &Server{store: marks.New(dataDir)}
+}
+
+// Serve reads messages from in and writes replies to out until in ends.
+// Only JSON-RPC messages are written to out. It returns an error only when
+// reading in or writing out fails.
+func (s *Server) Serve(in io.Reader, out io.Writer) error {
+	r := bufio.NewReader(in)
+	w := bufio.NewWriter(out)
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return fmt.Errorf("cannot read stdin: %v", readErr)
+		}
+		if line = bytes.TrimSpace(line); len(line) > 0 {
+			if reply := s.handle(line); reply != nil {
+				data, err := marshal(reply, "")
+				if err != nil {
+					return fmt.Errorf("cannot encode reply: %v", err)
+				}
+				if _, err := w.Write(append(data, '\n')); err != nil {
+					return fmt.Errorf("cannot write stdout: %v", err)
+				}
+				if err := w.Flush(); err != nil {
+					return fmt.Errorf("cannot write stdout: %v", err)
+				}
+			}
+		}
+		if readErr != nil {
+			return nil
+		}
+	}
+}
+
+// handle returns the reply to one message, or nil for notifications and
+// for responses sent by the client.
+func (s *Server) handle(line []byte) *response {
+	if line[0] != '{' {
+		if json.Valid(line) {
+			return errorReply(nil, codeInvalidRequest, "expected a single JSON-RPC request object")
+		}
+		return errorReply(nil, codeParseError, "invalid JSON")
+	}
+	var req request
+	if err := json.Unmarshal(line, &req); err != nil {
+		if json.Valid(line) {
+			return errorReply(nil, codeInvalidRequest, "invalid JSON-RPC request")
+		}
+		return errorReply(nil, codeParseError, "invalid JSON")
+	}
+	if req.ID == nil || (req.Method == "" && (req.Result != nil || req.Error != nil)) {
+		// Notifications and responses from the client are never answered.
+		return nil
+	}
+	if !validID(req.ID) {
+		return errorReply(nil, codeInvalidRequest, "invalid JSON-RPC request: id must be a string or number")
+	}
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		return errorReply(req.ID, codeInvalidRequest, "invalid JSON-RPC request")
+	}
+
+	switch req.Method {
+	case "initialize":
+		return s.initialize(req)
+	case "ping":
+		return resultReply(req.ID, struct{}{})
+	case "tools/list":
+		return resultReply(req.ID, map[string]any{"tools": tools})
+	case "tools/call":
+		return s.callTool(req)
+	default:
+		return errorReply(req.ID, codeMethodNotFound, "method not found: "+req.Method)
+	}
+}
+
+// validID accepts a string or a number, as MCP requires.
+func validID(id json.RawMessage) bool {
+	var v any
+	if err := json.Unmarshal(id, &v); err != nil {
+		return false
+	}
+	switch v.(type) {
+	case string, float64:
+		return true
+	}
+	return false
+}
+
+func (s *Server) initialize(req request) *response {
+	var params struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if len(req.Params) > 0 {
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return errorReply(req.ID, codeInvalidParams, "invalid initialize params")
+		}
+	}
+	version := ProtocolVersion
+	if supportedVersions[params.ProtocolVersion] {
+		version = params.ProtocolVersion
+	}
+	return resultReply(req.ID, map[string]any{
+		"protocolVersion": version,
+		"capabilities":    map[string]any{"tools": map[string]any{}},
+		"serverInfo":      map[string]any{"name": "gmark", "version": buildVersion()},
+	})
+}
+
+func buildVersion() string {
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
+		return bi.Main.Version
+	}
+	return "(devel)"
+}
+
+func (s *Server) callTool(req request) *response {
+	var params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
+		return errorReply(req.ID, codeInvalidParams, `tools/call needs a "name"`)
+	}
+	var result toolResult
+	switch params.Name {
+	case "list_marks":
+		result = s.listMarks(params.Arguments)
+	case "get_mark":
+		result = s.getMark(params.Arguments)
+	case "delete_mark":
+		result = s.deleteMark(params.Arguments)
+	default:
+		return errorReply(req.ID, codeInvalidParams, "unknown tool: "+params.Name)
+	}
+	return resultReply(req.ID, result)
+}
+
+func (s *Server) listMarks(args json.RawMessage) toolResult {
+	var a struct {
+		URL *string `json:"url"`
+	}
+	if err := decodeArgs(args, &a, "url"); err != nil {
+		return toolError(err.Error())
+	}
+	url := ""
+	if a.URL != nil {
+		if *a.URL == "" {
+			return toolError(`argument "url" must not be empty; leave it out to list all marks`)
+		}
+		url = *a.URL
+	}
+	list, err := s.store.List(url)
+	if err != nil {
+		return toolError(err.Error())
+	}
+	return jsonResult(list)
+}
+
+func (s *Server) getMark(args json.RawMessage) toolResult {
+	id, err := idArg(args)
+	if err != nil {
+		return toolError(err.Error())
+	}
+	m, err := s.store.Get(id)
+	if err != nil {
+		return toolError(storeMessage(id, err))
+	}
+	return jsonResult(m)
+}
+
+func (s *Server) deleteMark(args json.RawMessage) toolResult {
+	id, err := idArg(args)
+	if err != nil {
+		return toolError(err.Error())
+	}
+	if err := s.store.Delete(id); err != nil {
+		return toolError(storeMessage(id, err))
+	}
+	return toolResult{Content: []content{{Type: "text", Text: "Deleted mark " + id + "."}}}
+}
+
+func idArg(args json.RawMessage) (string, error) {
+	var a struct {
+		ID *string `json:"id"`
+	}
+	if err := decodeArgs(args, &a, "id"); err != nil {
+		return "", err
+	}
+	if a.ID == nil {
+		return "", errors.New(`missing argument "id", such as "M-7"`)
+	}
+	if _, err := marks.ParseID(*a.ID); err != nil {
+		return "", err
+	}
+	return *a.ID, nil
+}
+
+// decodeArgs decodes tool arguments into v, accepting only the argument
+// names given, matched exactly. The names are checked before decoding into v
+// because encoding/json matches struct fields case-insensitively. An argument
+// given as null is rejected, so it is never mistaken for one left out. Missing
+// arguments are the same as an empty object.
+func decodeArgs(args json.RawMessage, v any, names ...string) error {
+	if len(args) == 0 || string(args) == "null" {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(args, &fields); err != nil {
+		return errors.New("invalid arguments: expected a JSON object")
+	}
+	for name, value := range fields {
+		if !slices.Contains(names, name) {
+			return fmt.Errorf("invalid arguments: unknown argument %q", name)
+		}
+		if string(value) == "null" {
+			return fmt.Errorf("invalid arguments: %q must be a string, not null", name)
+		}
+	}
+	if err := json.Unmarshal(args, v); err != nil {
+		return fmt.Errorf("invalid arguments: %v", err)
+	}
+	return nil
+}
+
+func storeMessage(id string, err error) string {
+	if errors.Is(err, marks.ErrNotFound) {
+		return "Mark " + id + " not found."
+	}
+	return err.Error()
+}
+
+func jsonResult(v any) toolResult {
+	data, err := marshal(v, "  ")
+	if err != nil {
+		return toolError("cannot encode marks: " + err.Error())
+	}
+	return toolResult{Content: []content{{Type: "text", Text: string(data)}}}
+}
+
+func toolError(msg string) toolResult {
+	return toolResult{Content: []content{{Type: "text", Text: msg}}, IsError: true}
+}
+
+func resultReply(id json.RawMessage, result any) *response {
+	return &response{JSONRPC: "2.0", ID: id, Result: result}
+}
+
+func errorReply(id json.RawMessage, code int, msg string) *response {
+	if id == nil {
+		id = json.RawMessage("null")
+	}
+	return &response{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: msg}}
+}
+
+// marshal encodes v without escaping <, >, and &, so HTML snippets in marks
+// stay readable for agents.
+func marshal(v any, indent string) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", indent)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}

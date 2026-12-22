@@ -2,15 +2,18 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vacuumware/gmark/internal/config"
 	"github.com/vacuumware/gmark/overlay"
@@ -62,8 +65,12 @@ func listenAddr(t *testing.T, dir string) string {
 }
 
 func runCmd(args ...string) (code int, stdout, stderr string) {
+	return runCmdIn("", args...)
+}
+
+func runCmdIn(stdin string, args ...string) (code int, stdout, stderr string) {
 	var out, errOut bytes.Buffer
-	code = run(args, &out, &errOut)
+	code = run(args, strings.NewReader(stdin), &out, &errOut)
 	return code, out.String(), errOut.String()
 }
 
@@ -276,7 +283,7 @@ func TestStdoutWriteFailureExitsWithError(t *testing.T) {
 			args = append(args, "--data", dir)
 		}
 		var errOut bytes.Buffer
-		code := run(args, failingWriter{}, &errOut)
+		code := run(args, strings.NewReader(""), failingWriter{}, &errOut)
 		if code != 1 {
 			t.Errorf("%v: exit %d, want 1", args, code)
 		}
@@ -333,9 +340,184 @@ func TestUsageErrors(t *testing.T) {
 	}
 }
 
-func TestMCPNotImplemented(t *testing.T) {
-	code, _, errOut := runCmd("mcp", "--data", t.TempDir())
-	if code != 1 || !strings.Contains(errOut, "not implemented") {
+// mcpReplies decodes the newline-delimited JSON-RPC replies written by gmark mcp.
+func mcpReplies(t *testing.T, out string) []map[string]any {
+	t.Helper()
+	var replies []map[string]any
+	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+		var r map[string]any
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("stdout line is not JSON-RPC: %q", line)
+		}
+		replies = append(replies, r)
+	}
+	return replies
+}
+
+// toolText returns the text of a tools/call reply and whether it is an error.
+func toolText(t *testing.T, reply map[string]any) (string, bool) {
+	t.Helper()
+	result, ok := reply["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("no result in reply: %v", reply)
+	}
+	content := result["content"].([]any)
+	return content[0].(map[string]any)["text"].(string), result["isError"] == true
+}
+
+func TestMCPNeedsNoConfig(t *testing.T) {
+	in := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_marks","arguments":{}}}
+`
+	code, out, errOut := runCmdIn(in, "mcp", "--data", t.TempDir())
+	if code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	replies := mcpReplies(t, out)
+	if len(replies) != 2 {
+		t.Fatalf("got %d replies, want 2:\n%s", len(replies), out)
+	}
+	if text, isErr := toolText(t, replies[1]); isErr || text != "[]" {
+		t.Fatalf("list_marks: %q, isError %v", text, isErr)
+	}
+}
+
+func TestMCPUsageErrors(t *testing.T) {
+	for _, args := range [][]string{{"mcp", "extra"}, {"mcp", "--nope"}} {
+		if code, out, _ := runCmd(args...); code != 2 || out != "" {
+			t.Errorf("%v: exit %d, stdout %q", args, code, out)
+		}
+	}
+}
+
+// TestEndToEnd runs the whole loop: a browser-style POST /marks saves a mark,
+// the notify command fires with its ID, gmark mcp lists, gets, and deletes it,
+// and GET /marks no longer returns it.
+func TestEndToEnd(t *testing.T) {
+	dir := newDataDir(t)
+	runs := filepath.Join(t.TempDir(), "runs")
+	script := filepath.Join(t.TempDir(), "notify.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho \"$1 $GMARK_MARK_ID $GMARK_MARK_FILE\" >> \""+runs+"\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := strings.Replace(testConfig, `"origins"`, `"notify": {"command": ["`+script+`"], "timeout": "5s"},
+  "origins"`, 1)
+	cfg = strings.Replace(cfg, "127.0.0.1:7391", listenAddr(t, dir), 1)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const page = "http://localhost:3000/pricing?plan=pro"
+	body := `{
+	  "kind": "element",
+	  "url": "` + page + `",
+	  "title": "Pricing",
+	  "element": {
+	    "selector": "main > button.primary", "tag": "button", "text": "Choose Pro",
+	    "html": "<button class=\"primary\">Choose Pro</button>", "html_truncated": false,
+	    "rect": { "x": 24, "y": 612, "width": 160, "height": 44 }
+	  },
+	  "viewport": { "width": 412, "height": 915, "device_pixel_ratio": 2.625, "scroll_x": 0, "scroll_y": 480 },
+	  "screen": { "width": 412, "height": 915 },
+	  "user_agent": "Mozilla/5.0 (Linux; Android 15) Chrome/131"
+	}`
+
+	served := false
+	stubServe(t, func(ln net.Listener, h http.Handler) error {
+		served = true
+		go http.Serve(ln, h)
+		base := "http://" + ln.Addr().String()
+		tok, err := config.ReadToken(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := func(method, target, body string) (int, string) {
+			t.Helper()
+			req, _ := http.NewRequest(method, base+target, strings.NewReader(body))
+			req.Header.Set("Origin", "http://localhost:3000")
+			req.Header.Set("X-Gmark-Token", tok)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			data, _ := io.ReadAll(resp.Body)
+			return resp.StatusCode, string(data)
+		}
+		listPage := "/marks?url=" + url.QueryEscape(page)
+
+		// Save a mark the way the overlay does.
+		status, saved := request(http.MethodPost, "/marks", body)
+		if status != http.StatusCreated || !strings.Contains(saved, `"id":"M-1"`) {
+			t.Fatalf("POST /marks: %d %s", status, saved)
+		}
+
+		// The notify command fires with the new ID.
+		markFile := filepath.Join(dir, "marks", "M-1.json")
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			data, _ := os.ReadFile(runs)
+			if got := string(data); got != "" {
+				if want := "M-1 M-1 " + markFile + "\n"; got != want {
+					t.Fatalf("notify ran with %q, want %q", got, want)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("notify command did not run")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		// An agent lists, gets, and deletes the mark through gmark mcp.
+		in := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_marks","arguments":{"url":"` + page + `"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_mark","arguments":{"id":"M-1"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"delete_mark","arguments":{"id":"M-1"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_mark","arguments":{"id":"M-1"}}}
+`
+		code, out, errOut := runCmdIn(in, "mcp", "--data", dir)
+		if code != 0 {
+			t.Fatalf("gmark mcp exit %d: %s", code, errOut)
+		}
+		replies := mcpReplies(t, out)
+		if len(replies) != 5 {
+			t.Fatalf("got %d MCP replies, want 5:\n%s", len(replies), out)
+		}
+		var listed []map[string]any
+		text, _ := toolText(t, replies[1])
+		if err := json.Unmarshal([]byte(text), &listed); err != nil || len(listed) != 1 || listed[0]["id"] != "M-1" {
+			t.Fatalf("list_marks: %s", text)
+		}
+		text, isErr := toolText(t, replies[2])
+		var got map[string]any
+		if err := json.Unmarshal([]byte(text), &got); err != nil || isErr || got["id"] != "M-1" || got["url"] != page {
+			t.Fatalf("get_mark: %s", text)
+		}
+		if text, isErr := toolText(t, replies[3]); isErr || !strings.Contains(text, "M-1") {
+			t.Fatalf("delete_mark: %q, isError %v", text, isErr)
+		}
+		if text, isErr := toolText(t, replies[4]); !isErr || !strings.Contains(text, "not found") {
+			t.Fatalf("get_mark after delete: %q, isError %v", text, isErr)
+		}
+
+		// Reloading the page no longer shows the mark.
+		if status, list := request(http.MethodGet, listPage, ""); status != http.StatusOK || strings.TrimSpace(list) != "[]" {
+			t.Fatalf("GET /marks after delete: %d %s", status, list)
+		}
+		if _, err := os.Stat(markFile); !os.IsNotExist(err) {
+			t.Fatalf("mark file still exists: %v", err)
+		}
+		return nil
+	})
+
+	if code, _, errOut := runCmd("serve", "--data", dir); code != 0 {
+		t.Fatalf("serve exit %d: %s", code, errOut)
+	}
+	if !served {
+		t.Fatal("serve did not start the HTTP server")
 	}
 }
