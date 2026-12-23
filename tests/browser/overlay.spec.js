@@ -1,6 +1,8 @@
 // Browser tests for overlay/gmark.js (0001 spec §12.2 and 0002 spec §12.2),
 // against the real gmark server. Touch drags use CDP Input.dispatchTouchEvent,
 // because Playwright's touchscreen helper only taps.
+const fs = require("node:fs");
+const path = require("node:path");
 const { test, expect } = require("./fixtures");
 
 const MOBILE = { viewport: { width: 412, height: 915 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2.625 };
@@ -623,11 +625,7 @@ test.describe("draft", () => {
     expect(m.x + m.width / 2).toBe(vw / 2);
     expect(r.x + r.width).toBe(vw - 16);
     expect(new Set([l.y, m.y, r.y]).size).toBe(1);
-
-    // Record has no action yet and saves nothing.
-    await recordButton(page).click();
     await page.waitForTimeout(300);
-    expect(await overlayState(page)).toBe("draft");
     expect(sent).toHaveLength(0);
   });
 
@@ -757,6 +755,500 @@ test.describe("draft", () => {
       ];
       expect(boxes.map((b) => b.x + b.width / 2)).toEqual([38, 206, 374]);
       expect(boxes.map((b) => b.y + b.height)).toEqual([899, 899, 899]);
+    });
+  });
+});
+
+// --- voice notes on a draft (0002 spec §6.2, §6.3, §6.4) ---
+
+// trackMedia wraps getUserMedia only to keep the tracks it returns, and
+// counts the recorders made; the real APIs still run. With hold, each
+// microphone request waits until window.gmRelease() is called.
+function trackMedia(page, { hold = false } = {}) {
+  return page.addInitScript((hold) => {
+    window.gmTracks = [];
+    window.gmRecorders = 0;
+    const md = navigator.mediaDevices;
+    if (!md) return; // not a secure context
+    const real = md.getUserMedia.bind(md);
+    let release;
+    const released = new Promise((r) => (release = r));
+    window.gmRelease = release;
+    md.getUserMedia = async (c) => {
+      if (hold) await released;
+      const stream = await real(c);
+      window.gmTracks.push(...stream.getTracks());
+      return stream;
+    };
+    const Real = window.MediaRecorder;
+    window.MediaRecorder = class extends Real {
+      constructor(...args) {
+        super(...args);
+        window.gmRecorders++;
+        window.gmRecorder = this;
+      }
+    };
+  }, hold);
+}
+
+const trackStates = (page) => page.evaluate(() => window.gmTracks.map((t) => t.readyState));
+
+// recordNote records for ms milliseconds on the open draft.
+async function recordNote(page, ms = 300, tap = false) {
+  const before = await page.evaluate(() => window.gmTracks.length);
+  if (tap) await recordButton(page).tap();
+  else await recordButton(page).click();
+  await expect.poll(() => overlayState(page)).toBe("recording");
+  await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBeGreaterThan(before);
+  await page.waitForTimeout(ms);
+  if (tap) await recordButton(page).tap();
+  else await recordButton(page).click();
+  await waitDraft(page);
+}
+
+async function draftOnTarget(page, gm) {
+  await open(page, gm);
+  await arm(page);
+  await page.mouse.click(...Object.values(await center(page, "#target")));
+  await waitDraft(page);
+}
+
+const voiceSizes = (gm, id) => gm.voiceFiles(id).map((f) => fs.statSync(path.join(gm.dataDir, "marks", id, f)).size);
+
+test.describe("voice notes on a draft", () => {
+  test("record shows stop, and check and cancel are disabled while recording and finishing", async ({ page, gm }) => {
+    await trackMedia(page);
+    // The real stop is delayed, so the finishing state can be seen.
+    await page.addInitScript(() => {
+      const stop = MediaRecorder.prototype.stop;
+      MediaRecorder.prototype.stop = function () {
+        setTimeout(() => stop.call(this), 800);
+      };
+    });
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+
+    await recordButton(page).click();
+    await expect.poll(() => overlayState(page)).toBe("recording");
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+    const dot = () => recordButton(page).evaluate((el) => {
+      const s = getComputedStyle(el, "::before");
+      return { background: s.backgroundColor, radius: s.borderTopLeftRadius, animation: s.animationName };
+    });
+    expect(await dot()).toEqual({ background: RED, radius: "2px", animation: "none" });
+    for (const el of [cancelButton(page), button(page)]) {
+      expect(await el.evaluate((e) => getComputedStyle(e).opacity)).toBe("0.5");
+    }
+    await cancelButton(page).click();
+    await button(page).click();
+    await page.keyboard.press("Escape");
+    expect(await overlayState(page)).toBe("recording");
+
+    await recordButton(page).click();
+    expect(await overlayState(page)).toBe("finishing");
+    expect((await dot()).animation).toBe("gmark-spin");
+    await cancelButton(page).click();
+    await button(page).click();
+    await recordButton(page).click();
+    expect(await overlayState(page)).toBe("finishing");
+
+    await waitDraft(page);
+    expect(await trackStates(page)).toEqual(["ended"]);
+    expect((await dot()).radius).toBe("50%");
+    expect(sent).toHaveLength(0);
+    expect(gm.entries()).toEqual([]);
+
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    expect(sent).toHaveLength(1);
+  });
+
+  test("check sends multipart with the recordings in order", async ({ page, gm }) => {
+    await trackMedia(page);
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordNote(page, 200);
+    await recordNote(page, 1500);
+    expect(sent).toHaveLength(0);
+    expect(gm.entries()).toEqual([]);
+
+    await button(page).click();
+    await waitIdle(page);
+    await waitForMarks(gm, 1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].headers()["content-type"]).toMatch(/^multipart\/form-data; boundary=/);
+    const body = sent[0].postDataBuffer().toString("latin1");
+    const names = [...body.matchAll(/name="([^"]+)"/g)].map((m) => m[1]);
+    expect(names).toEqual(["mark", "voice", "voice"]);
+    expect([...body.matchAll(/Content-Type: ([^\r]+)/g)].map((m) => m[1])).toEqual(["application/json", "audio/webm", "audio/webm"]);
+
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm", "voice-2.webm"]);
+    const [first, second] = voiceSizes(gm, "M-1");
+    expect(first).toBeGreaterThan(0);
+    expect(second).toBeGreaterThan(first);
+    expect(await trackStates(page)).toEqual(["ended", "ended"]);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+
+  test("cancel drops the recordings and nothing reaches the server", async ({ page, gm }) => {
+    await trackMedia(page);
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await cancelButton(page).click();
+    await waitIdle(page);
+
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    await recordNote(page);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+    expect(gm.entries()).toEqual([]);
+    expect(await trackStates(page)).toEqual(["ended", "ended"]);
+  });
+
+  test("after ten recordings record is disabled", async ({ page, gm }) => {
+    test.setTimeout(60000);
+    await trackMedia(page);
+    await draftOnTarget(page, gm);
+    for (let i = 0; i < 10; i++) await recordNote(page, 100);
+    await expect(recordButton(page)).toHaveClass(/gmark-full/);
+    expect(await recordButton(page).evaluate((e) => getComputedStyle(e).opacity)).toBe("0.5");
+    await recordButton(page).click();
+    await page.waitForTimeout(300);
+    expect(await overlayState(page)).toBe("draft");
+    expect(await page.evaluate(() => window.gmRecorders)).toBe(10);
+
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toHaveLength(10);
+  });
+
+  test("on a page that is not a secure context, record shows why it cannot record", async ({ page, gm }) => {
+    const sent = posts(page, gm);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.goto(gm.insecureUrl("index.html", gm.token))]);
+    expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    await expect(recordButton(page)).toBeVisible();
+    await recordButton(page).click();
+    await expect(message(page)).toHaveText("recording needs HTTPS or localhost");
+    expect(await overlayState(page)).toBe("draft");
+
+    await button(page).click();
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.url).toBe(`${new URL(gm.insecureUrl()).origin}/index.html`);
+    expect(sent[0].headers()["content-type"]).toBe("application/json");
+  });
+
+  test("a denied microphone leaves the draft working", async ({ page, gm }) => {
+    await page.addInitScript(() => {
+      navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("denied", "NotAllowedError"));
+    });
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect(message(page)).toHaveText("microphone not available");
+    await waitDraft(page);
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual([]);
+  });
+
+  test("a recorder that reports video/webm is sent as audio/webm", async ({ page, gm }) => {
+    await trackMedia(page);
+    await page.addInitScript(() => {
+      Object.defineProperty(MediaRecorder.prototype, "mimeType", { get: () => "video/webm;codecs=vp8,opus" });
+    });
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(sent[0].postDataBuffer().toString("latin1")).toContain("Content-Type: audio/webm\r\n");
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+  });
+
+  test("a recording in an unsupported format is dropped and not sent", async ({ page, gm }) => {
+    await trackMedia(page);
+    await page.addInitScript(() => {
+      Object.defineProperty(MediaRecorder.prototype, "mimeType", { get: () => "audio/x-unknown" });
+    });
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await expect(message(page)).toHaveText("recording format not supported");
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].headers()["content-type"]).toBe("application/json");
+    expect(gm.voiceFiles("M-1")).toEqual([]);
+  });
+
+  test("a failed save keeps the recordings", async ({ page, gm }) => {
+    await trackMedia(page);
+    let reject = true;
+    await page.route(`${gm.base}/marks`, (route) => {
+      if (route.request().method() !== "POST" || !reject) return route.continue();
+      return route.fulfill({
+        status: 413,
+        contentType: "application/json",
+        headers: { "Access-Control-Allow-Origin": gm.origin },
+        body: '{"error":"too large"}'
+      });
+    });
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await button(page).click();
+    await expect(message(page)).toHaveText("mark not saved");
+    await waitDraft(page);
+    expect(gm.entries()).toEqual([]);
+
+    reject = false;
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+  });
+
+  test("an unconfirmed save that took effect shows the new mark with its voice note", async ({ page, gm }) => {
+    await trackMedia(page);
+    await page.route(`${gm.base}/marks`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const response = await route.fetch();
+      return route.fulfill({ response, status: 500 });
+    });
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), button(page).click()]);
+    await expect(message(page)).toHaveText(NOT_CONFIRMED);
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    expect(await overlayState(page)).toBe("draft");
+    await expect(draftOutline(page)).toBeVisible();
+  });
+
+  test("an unconfirmed save that did not take effect keeps the draft and its recording", async ({ page, gm }) => {
+    await trackMedia(page);
+    let fail = true;
+    await page.route(`${gm.base}/marks`, (route) => {
+      if (route.request().method() !== "POST" || !fail) return route.continue();
+      return route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        headers: { "Access-Control-Allow-Origin": gm.origin },
+        body: '{"error":"disk"}'
+      });
+    });
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), button(page).click()]);
+    await expect(message(page)).toHaveText(NOT_CONFIRMED);
+    await expect(badges(page)).toHaveCount(0);
+    expect(await overlayState(page)).toBe("draft");
+    expect(gm.entries()).toEqual([]);
+
+    fail = false;
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+  });
+
+  test("a 401 while recording turns the overlay off and stops the microphone", async ({ page, gm }) => {
+    await trackMedia(page);
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+    const old = gm.token;
+    gm.rotate();
+    // Reopening the enable link reloads the marks, which now gets a 401.
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.evaluate((t) => (location.hash = "#gmark=" + t), old)]);
+    await expect.poll(() => overlayState(page)).toBe("none");
+    expect(await trackStates(page)).toEqual(["ended"]);
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+    expect(gm.entries()).toEqual([]);
+  });
+
+  test("a microphone request answered after the overlay turned off starts no recording", async ({ page, gm }) => {
+    await trackMedia(page, { hold: true });
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => overlayState(page)).toBe("recording");
+    const old = gm.token;
+    gm.rotate();
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.evaluate((t) => (location.hash = "#gmark=" + t), old)]);
+    await expect.poll(() => overlayState(page)).toBe("none");
+
+    await page.evaluate(() => window.gmRelease());
+    await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
+    await expect.poll(() => trackStates(page)).toEqual(["ended"]);
+    expect(await page.evaluate(() => window.gmRecorders)).toBe(0);
+  });
+
+  test("stop before the microphone is granted keeps nothing", async ({ page, gm }) => {
+    await trackMedia(page, { hold: true });
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => overlayState(page)).toBe("recording");
+    await recordButton(page).click();
+    await waitDraft(page);
+    await page.evaluate(() => window.gmRelease());
+    await expect.poll(() => trackStates(page)).toEqual(["ended"]);
+    expect(await page.evaluate(() => window.gmRecorders)).toBe(0);
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual([]);
+  });
+
+  test("a recorder error keeps the audio it still delivers", async ({ page, gm }) => {
+    await trackMedia(page);
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+    await page.waitForTimeout(500);
+    // A failing recorder is inactive when its error fires; its last data and
+    // its stop event follow.
+    await page.evaluate(() => {
+      const r = window.gmRecorder;
+      r.stop();
+      r.dispatchEvent(new Event("error"));
+    });
+    await waitDraft(page);
+    expect(await trackStates(page)).toEqual(["ended"]);
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    expect(voiceSizes(gm, "M-1")[0]).toBeGreaterThan(0);
+  });
+
+  for (const phase of ["recording", "finishing"]) {
+    test(`pagehide while ${phase} leaves a usable draft when the page is shown again`, async ({ page, gm }) => {
+      await trackMedia(page);
+      // The first stop is held back, so the finishing state lasts.
+      await page.addInitScript(() => {
+        const stop = MediaRecorder.prototype.stop;
+        let first = true;
+        MediaRecorder.prototype.stop = function () {
+          if (!first) return stop.call(this);
+          first = false;
+          setTimeout(() => stop.call(this), 800);
+        };
+      });
+      const sent = posts(page, gm);
+      await draftOnTarget(page, gm);
+      await recordButton(page).click();
+      await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+      await page.waitForTimeout(300);
+      if (phase === "finishing") {
+        await recordButton(page).click();
+        expect(await overlayState(page)).toBe("finishing");
+      }
+      // What the browser sends when the page goes into, and comes back from,
+      // the back-forward cache.
+      await page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      });
+      expect(await overlayState(page)).toBe("draft");
+      expect(await trackStates(page)).toEqual(["ended"]);
+      await page.waitForTimeout(1000);
+      expect(await overlayState(page)).toBe("draft");
+      expect(sent).toHaveLength(0);
+
+      await recordNote(page);
+      await button(page).click();
+      await waitForMarks(gm, 1);
+      expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    });
+  }
+
+  test("pagehide while saving ignores the save's result and leaves the draft unconfirmed", async ({ page, gm }) => {
+    await trackMedia(page);
+    let release;
+    const released = new Promise((r) => (release = r));
+    let answered;
+    const answer = new Promise((r) => (answered = r));
+    await page.route(`${gm.base}/marks`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      await released;
+      const response = await route.fetch();
+      await route.fulfill({ response });
+      answered(response.status());
+    });
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await button(page).click();
+    expect(await overlayState(page)).toBe("saving");
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    });
+    expect(await overlayState(page)).toBe("draft");
+    await expect(message(page)).toHaveText(NOT_CONFIRMED);
+
+    release();
+    expect(await answer).toBe(201);
+    await waitForMarks(gm, 1);
+    await page.waitForTimeout(300);
+    expect(await overlayState(page)).toBe("draft");
+    await expect(draftOutline(page)).toBeVisible();
+    await expect(message(page)).toHaveText(NOT_CONFIRMED);
+    await expect(badges(page)).toHaveCount(0);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+  });
+
+  test("a recording over 50 MiB is dropped in the browser and the draft still works", async ({ page, gm }) => {
+    await trackMedia(page);
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+    await expect.poll(() => page.evaluate(() => window.gmRecorder.state)).toBe("recording");
+    // The recorder hands over 50 MiB at once; its own data follows on stop.
+    await page.evaluate(() => {
+      const big = new Blob([new Uint8Array(50 * 1024 * 1024)], { type: "audio/webm" });
+      window.gmRecorder.dispatchEvent(new BlobEvent("dataavailable", { data: big }));
+    });
+    await page.waitForTimeout(200);
+    await recordButton(page).click();
+    await waitDraft(page);
+    await expect(message(page)).toHaveText("voice note too long");
+    expect(await trackStates(page)).toEqual(["ended"]);
+    expect(sent).toHaveLength(0);
+
+    await recordNote(page);
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].postDataBuffer().length).toBeLessThan(1024 * 1024);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("tap record, tap stop, and tap the check saves the mark with its voice note", async ({ page, gm }) => {
+      await trackMedia(page);
+      const sent = posts(page, gm);
+      await open(page, gm);
+      await arm(page, true);
+      await page.touchscreen.tap(...Object.values(await center(page, "#target")));
+      await waitDraft(page);
+      await recordNote(page, 300, true);
+      expect(sent).toHaveLength(0);
+      await button(page).tap();
+      await waitForMarks(gm, 1);
+      await waitIdle(page);
+      expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+      expect(await trackStates(page)).toEqual(["ended"]);
+      expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
     });
   });
 });

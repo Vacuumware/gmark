@@ -21,13 +21,23 @@
   var TOKEN_HEADER = "X-Gmark-Token";
   var DRAG_MIN = 10; // CSS pixels
   var REQUEST_TIMEOUT = 10000;
+  var UPLOAD_TIMEOUT = 600000; // requests that carry voice notes
   var TRACK_INTERVAL = 250;
   var MAX_TEXT = 200; // Unicode code points
   var MAX_HTML = 2000; // Unicode code points
   var MAX_BOX_ELEMENTS = 20;
+  var MAX_VOICE_NOTES = 10; // per draft
+  var MAX_VOICE_BYTES = 50 * 1024 * 1024;
+  // The media types the server accepts. Some Chromium versions report
+  // video/webm for an audio-only recording.
+  var VOICE_TYPES = { "audio/webm": "audio/webm", "video/webm": "audio/webm", "audio/ogg": "audio/ogg", "audio/mp4": "audio/mp4" };
   var NOT_SAVED = "mark not saved";
   var NOT_CONFIRMED = "save not confirmed; check the marks before saving again";
   var NOT_SUPPORTED = "not supported here";
+  var NEEDS_HTTPS = "recording needs HTTPS or localhost";
+  var NO_MICROPHONE = "microphone not available";
+  var TOO_LONG = "voice note too long";
+  var BAD_FORMAT = "recording format not supported";
 
   var HOST_STYLE = {
     all: "initial",
@@ -52,12 +62,14 @@
     ".gmark-layer { position: fixed; inset: 0; display: none; background: transparent; cursor: crosshair;",
     "  pointer-events: auto; touch-action: none; user-select: none; -webkit-user-select: none;",
     "  -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }",
-    ".gmark-armed .gmark-layer, .gmark-draft .gmark-layer, .gmark-saving .gmark-layer { display: block; }",
-    ".gmark-draft .gmark-layer { cursor: default; }",
+    ".gmark-armed .gmark-layer, .gmark-draft .gmark-layer, .gmark-recording .gmark-layer,",
+    ".gmark-finishing .gmark-layer, .gmark-saving .gmark-layer { display: block; }",
+    ".gmark-draft .gmark-layer, .gmark-recording .gmark-layer, .gmark-finishing .gmark-layer { cursor: default; }",
     ".gmark-saving .gmark-layer { cursor: progress; }",
     ".gmark-draft-mark { position: fixed; display: none; border: 2px dashed #e5484d; border-radius: 2px;",
     "  pointer-events: none; }",
-    ".gmark-draft .gmark-draft-mark, .gmark-saving .gmark-draft-mark { display: block; }",
+    ".gmark-draft .gmark-draft-mark, .gmark-recording .gmark-draft-mark, .gmark-finishing .gmark-draft-mark,",
+    ".gmark-saving .gmark-draft-mark { display: block; }",
     ".gmark-drag { position: fixed; display: none; border: 2px dashed #2f6fed; background: rgba(47, 111, 237, 0.12);",
     "  pointer-events: none; }",
     ".gmark-control { position: fixed; bottom: calc(16px + env(safe-area-inset-bottom, 0px));",
@@ -70,13 +82,21 @@
     ".gmark-record { left: calc(50% - 22px); border-color: #e5484d; }",
     ".gmark-record::before { content: ''; display: block; width: 16px; height: 16px; margin: auto;",
     "  border-radius: 50%; background: #e5484d; }",
+    ".gmark-recording .gmark-record::before { border-radius: 2px; }",
+    ".gmark-finishing .gmark-record::before { width: 18px; height: 18px; border: 3px solid rgba(229, 72, 77, 0.3);",
+    "  border-top-color: #e5484d; background: transparent; animation: gmark-spin 0.8s linear infinite; }",
     ".gmark-cancel, .gmark-record { display: none; }",
-    ".gmark-draft .gmark-cancel, .gmark-draft .gmark-record,",
+    ".gmark-draft .gmark-cancel, .gmark-draft .gmark-record, .gmark-recording .gmark-cancel, .gmark-recording .gmark-record,",
+    ".gmark-finishing .gmark-cancel, .gmark-finishing .gmark-record,",
     ".gmark-saving .gmark-cancel, .gmark-saving .gmark-record { display: block; }",
-    ".gmark-armed .gmark-button, .gmark-draft .gmark-button, .gmark-saving .gmark-button {",
-    "  background: #2f6fed; color: #fff; }",
+    ".gmark-armed .gmark-button, .gmark-draft .gmark-button, .gmark-recording .gmark-button,",
+    ".gmark-finishing .gmark-button, .gmark-saving .gmark-button { background: #2f6fed; color: #fff; }",
     ".gmark-saving .gmark-control { cursor: progress; }",
-    ".gmark-saving .gmark-cancel, .gmark-saving .gmark-record { opacity: 0.5; }",
+    ".gmark-saving .gmark-cancel, .gmark-saving .gmark-record, .gmark-recording .gmark-cancel,",
+    ".gmark-recording .gmark-button, .gmark-finishing .gmark-cancel, .gmark-finishing .gmark-button,",
+    ".gmark-draft .gmark-record.gmark-full { opacity: 0.5; }",
+    ".gmark-recording .gmark-cancel, .gmark-recording .gmark-button, .gmark-finishing .gmark-control,",
+    ".gmark-draft .gmark-record.gmark-full { cursor: default; }",
     ".gmark-saving .gmark-button::before { content: ''; display: block; width: 18px; height: 18px; margin: auto;",
     "  border: 3px solid rgba(255, 255, 255, 0.4); border-top-color: #fff; border-radius: 50%;",
     "  animation: gmark-spin 0.8s linear infinite; }",
@@ -103,21 +123,29 @@
     idle: ["+", "gmark: mark something"],
     armed: ["\u00d7", "gmark: cancel"],
     draft: ["\u2713", "gmark: save mark"],
+    recording: ["\u2713", "gmark: save mark"],
+    finishing: ["\u2713", "gmark: save mark"],
     saving: ["", "gmark: saving"]
   };
 
   var token = null; // the token in use; "" when no token is required; null while off
-  var state = "off"; // off, idle, armed, draft, saving
+  var state = "off"; // off, idle, armed, draft, recording, finishing, saving
   var ui = null;
   var gesture = null;
-  var draft = null; // {mark, box, pos}: the unsaved mark, placed like a saved one
+  var draft = null; // {mark, box, pos, voices}: the unsaved mark, placed like a saved one, and its recordings
   var drawn = []; // {mark, box, pos}
+  // The recording in progress, {stream, recorder, chunks}, kept in one place
+  // so dropRecording can always stop it. Replacing it marks a microphone
+  // request that is still waiting as abandoned.
+  var rec = null;
   var tracker = 0;
   var msgTimer = 0;
   var loadSeq = 0;
+  var saveSeq = 0; // a save whose number is no longer saveSeq is ignored
 
   enable();
   window.addEventListener("hashchange", enable);
+  window.addEventListener("pagehide", onPageHide);
 
   // --- enabling and the token ---
 
@@ -233,8 +261,12 @@
     layer.addEventListener("wheel", onWheel, { passive: false });
     button.addEventListener("click", onButton);
     cancel.addEventListener("click", onCancelDraft);
+    record.addEventListener("click", onRecord);
 
-    ui = { host: host, root: root, marks: marks, draftBox: draftBox, layer: layer, drag: drag, button: button, msg: msg };
+    ui = {
+      host: host, root: root, marks: marks, draftBox: draftBox, layer: layer, drag: drag,
+      button: button, record: record, msg: msg
+    };
     document.documentElement.appendChild(host);
     window.addEventListener("scroll", placeMarks, { capture: true, passive: true });
     window.addEventListener("resize", placeMarks);
@@ -304,11 +336,20 @@
     return s === "armed" || s === "draft";
   }
 
+  // hasDraft reports whether a draft is open in state s.
+  function hasDraft(s) {
+    return s === "draft" || s === "recording" || s === "finishing" || s === "saving";
+  }
+
+  // Leaving the draft states throws the draft and its recordings away.
   function setState(next) {
     if (escapes(state) && !escapes(next)) window.removeEventListener("keydown", onKey, true);
     if (!escapes(state) && escapes(next)) window.addEventListener("keydown", onKey, true);
     if (state === "armed" && next !== "armed") endGesture();
-    if (next === "idle" || next === "off") draft = null;
+    if (!hasDraft(next)) {
+      dropRecording();
+      draft = null;
+    }
     state = next;
     if (!ui) return;
     ui.root.className = "gmark-root gmark-" + next;
@@ -316,6 +357,15 @@
     ui.button.textContent = b[0];
     ui.button.setAttribute("aria-label", b[1]);
     ui.button.title = b[1];
+    updateRecordButton();
+  }
+
+  function updateRecordButton() {
+    var full = !!draft && draft.voices.length >= MAX_VOICE_NOTES;
+    var label = state === "recording" ? "gmark: stop recording" : "gmark: record a voice note";
+    ui.record.classList.toggle("gmark-full", full);
+    ui.record.setAttribute("aria-label", label);
+    ui.record.title = label;
   }
 
   function onButton() {
@@ -373,7 +423,7 @@
   // A mouse wheel would scroll the page under a drag in progress, or under an
   // open draft, which touch cannot scroll either.
   function onWheel(e) {
-    if (gesture || state === "draft" || state === "saving") e.preventDefault();
+    if (gesture || hasDraft(state)) e.preventDefault();
   }
 
   function track(e) {
@@ -562,16 +612,17 @@
   }
 
   // request sends the token sent in a header, never in the URL, and no
-  // token header when sent is "". It resolves to {status, data} once the
-  // whole body is read, or rejects on a network error or after the timeout.
-  function request(method, path, sent, body) {
+  // token header when sent is "". A string body is sent as JSON; a FormData
+  // body as multipart. It resolves to {status, data} once the whole body is
+  // read, or rejects on a network error or after timeout milliseconds.
+  function request(method, path, sent, body, timeout) {
     var ctrl = new AbortController();
     var timer = setTimeout(function () {
       ctrl.abort();
-    }, REQUEST_TIMEOUT);
+    }, timeout || REQUEST_TIMEOUT);
     var headers = {};
     if (sent) headers[TOKEN_HEADER] = sent;
-    if (body) headers["Content-Type"] = "application/json";
+    if (typeof body === "string") headers["Content-Type"] = "application/json";
     return fetch(BASE + path, {
       method: method,
       headers: headers,
@@ -599,7 +650,7 @@
   // makeDraft shows the mark, described as the page is now, as a draft.
   // Nothing is sent until the check is tapped.
   function makeDraft(fields) {
-    draft = { mark: markBody(fields), box: ui.draftBox, pos: "" };
+    draft = { mark: markBody(fields), box: ui.draftBox, pos: "", voices: [] };
     setState("draft");
     placeMark(draft);
   }
@@ -628,16 +679,30 @@
     return body;
   }
 
-  // save sends the draft. A 401 follows reject401 and drops the draft. Any
-  // other failure goes back to the draft. A 5xx,
-  // timeout, or network error may have saved the mark after all, so it is
-  // not reported as a failure, and the marks are reloaded to show what the
-  // server has.
+  // save sends the draft, as JSON, or as multipart with the mark first and
+  // then its recordings in order. A 401 follows reject401 and drops the
+  // draft. Any other failure goes back to the draft with its recordings. A
+  // 5xx, timeout, or network error may have saved the mark after all, so it
+  // is not reported as a failure, and the marks are reloaded to show what
+  // the server has.
   function save() {
     setState("saving");
+    var seq = ++saveSeq;
     var sent = token;
-    request("POST", "/marks", sent, JSON.stringify(draft.mark)).then(
+    var body = JSON.stringify(draft.mark);
+    var timeout = REQUEST_TIMEOUT;
+    if (draft.voices.length) {
+      var form = new FormData();
+      form.append("mark", new Blob([body], { type: "application/json" }));
+      draft.voices.forEach(function (voice) {
+        form.append("voice", voice);
+      });
+      body = form;
+      timeout = UPLOAD_TIMEOUT;
+    }
+    request("POST", "/marks", sent, body, timeout).then(
       function (res) {
+        if (seq !== saveSeq) return;
         if (res.status === 401) {
           var result = reject401(sent);
           if (state !== "saving") return;
@@ -658,7 +723,7 @@
         backToDraft(res.status >= 400 && res.status < 500 ? NOT_SAVED : NOT_CONFIRMED);
       },
       function () {
-        if (state === "saving") backToDraft(NOT_CONFIRMED);
+        if (seq === saveSeq && state === "saving") backToDraft(NOT_CONFIRMED);
       }
     );
   }
@@ -667,6 +732,134 @@
     setState("draft");
     showMessage(message, 6000);
     if (message === NOT_CONFIRMED) loadMarks();
+  }
+
+  // --- voice notes on a draft ---
+
+  // Recordings stay in the browser until the check is tapped, so cancel
+  // leaves nothing on the server.
+  function onRecord() {
+    if (state === "recording") {
+      stopRecording();
+      return;
+    }
+    if (state !== "draft" || draft.voices.length >= MAX_VOICE_NOTES) return;
+    var md = navigator.mediaDevices;
+    if (!window.isSecureContext || typeof MediaRecorder !== "function" || !md || !md.getUserMedia) {
+      showMessage(NEEDS_HTTPS, 4000);
+      return;
+    }
+    var r = { stream: null, recorder: null, chunks: [] };
+    rec = r;
+    setState("recording");
+    md.getUserMedia({ audio: true }).then(
+      function (stream) {
+        if (rec !== r) {
+          stopTracks(stream); // abandoned while the owner was asked
+          return;
+        }
+        r.stream = stream;
+        try {
+          r.recorder = new MediaRecorder(stream);
+          r.recorder.ondataavailable = function (e) {
+            if (e.data && e.data.size) r.chunks.push(e.data);
+          };
+          r.recorder.onstop = function () {
+            finishRecording(r);
+          };
+          r.recorder.onerror = stopRecording;
+          r.recorder.start();
+        } catch (e) {
+          recordingFailed(r);
+        }
+      },
+      function () {
+        recordingFailed(r);
+      }
+    );
+  }
+
+  function recordingFailed(r) {
+    if (rec !== r) return;
+    dropRecording();
+    setState("draft");
+    showMessage(NO_MICROPHONE, 4000);
+  }
+
+  // stopRecording ends the recording and keeps it. Before the microphone
+  // was granted there is nothing to keep.
+  function stopRecording() {
+    if (state !== "recording" || !rec) return;
+    if (!rec.recorder) {
+      dropRecording();
+      setState("draft");
+      return;
+    }
+    setState("finishing");
+    // After a recorder error the recorder may already be inactive, with its
+    // last data and its stop event still to come; onstop finishes then.
+    if (rec.recorder.state !== "inactive") rec.recorder.stop();
+  }
+
+  // finishRecording joins the recorded data into one Blob and adds it to the
+  // draft, unless it is too long or in a format the server refuses.
+  function finishRecording(r) {
+    if (rec !== r) return;
+    rec = null;
+    stopTracks(r.stream);
+    var first = r.chunks[0];
+    var type = VOICE_TYPES[baseType(r.recorder.mimeType || (first && first.type) || "")];
+    var voice = new Blob(r.chunks, { type: type || "" });
+    setState("draft");
+    if (!type) showMessage(BAD_FORMAT, 4000);
+    else if (voice.size > MAX_VOICE_BYTES) showMessage(TOO_LONG, 4000);
+    else if (voice.size > 0) draft.voices.push(voice);
+    updateRecordButton();
+  }
+
+  function baseType(mediaType) {
+    return mediaType.split(";")[0].trim().toLowerCase();
+  }
+
+  // dropRecording stops any recording without keeping it: the recorder and
+  // its data, the microphone tracks, and a microphone request still waiting
+  // for the owner's answer.
+  function dropRecording() {
+    var r = rec;
+    rec = null;
+    if (!r) return;
+    if (r.recorder) {
+      r.recorder.ondataavailable = null;
+      r.recorder.onstop = null;
+      r.recorder.onerror = null;
+      if (r.recorder.state !== "inactive") {
+        try {
+          r.recorder.stop();
+        } catch (e) {
+          // Already stopped.
+        }
+      }
+    }
+    stopTracks(r.stream);
+  }
+
+  // A page kept in the back-forward cache can be shown again, so the draft
+  // is left usable without its unfinished recording. A save still in flight
+  // is ignored; it may have taken effect, so it is shown as unconfirmed.
+  function onPageHide() {
+    dropRecording();
+    if (state === "recording" || state === "finishing") setState("draft");
+    if (state === "saving") {
+      saveSeq++;
+      backToDraft(NOT_CONFIRMED);
+    }
+  }
+
+  function stopTracks(stream) {
+    if (!stream) return;
+    stream.getTracks().forEach(function (track) {
+      track.stop();
+    });
   }
 
   function loadMarks() {

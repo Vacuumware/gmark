@@ -265,7 +265,7 @@ func TestGetMark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got marks.Mark
+	var got marks.Saved
 	if err := json.Unmarshal([]byte(text), &got); err != nil {
 		t.Fatal(err)
 	}

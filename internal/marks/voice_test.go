@@ -1,0 +1,539 @@
+package marks
+
+import (
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// setFailpoint records every step in steps and fails the steps in fail.
+// It is cleared when the test ends.
+func setFailpoint(t *testing.T, fail ...string) *[]string {
+	t.Helper()
+	var steps []string
+	Failpoint = func(step string) error {
+		steps = append(steps, step)
+		if slices.Contains(fail, step) {
+			return errors.New("injected failure at " + step)
+		}
+		return nil
+	}
+	t.Cleanup(func() { Failpoint = nil })
+	return &steps
+}
+
+func mustUpload(t *testing.T, s *Store, content, ext string) Upload {
+	t.Helper()
+	u, err := s.WriteUpload(strings.NewReader(content), ext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+// uploadFiles returns the names of .upload-* files left in the marks directory.
+func uploadFiles(t *testing.T, s *Store) []string {
+	t.Helper()
+	names, err := filepath.Glob(filepath.Join(s.Dir(), ".upload-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+func exists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+func readString(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestVoiceExt(t *testing.T) {
+	for in, want := range map[string]string{
+		"audio/webm":             ".webm",
+		"audio/webm;codecs=opus": ".webm",
+		"Audio/WebM":             ".webm",
+		"audio/ogg; codecs=opus": ".ogg",
+		"audio/mp4":              ".m4a",
+		"audio/wav":              "",
+		"video/webm":             "",
+		"":                       "",
+		"audio/webm;;":           "",
+	} {
+		got, ok := VoiceExt(in)
+		if got != want || ok != (want != "") {
+			t.Errorf("VoiceExt(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+	}
+}
+
+func TestCreateWithVoiceNotes(t *testing.T) {
+	s := newStore(t)
+	a := mustUpload(t, s, "first audio", ".webm")
+	b := mustUpload(t, s, "second", ".ogg")
+	saved, err := s.Create(decoded(t, elementBody), a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []VoiceNote{
+		{Number: 1, File: "voice-1.webm", Type: "audio/webm", Bytes: 11},
+		{Number: 2, File: "voice-2.ogg", Type: "audio/ogg", Bytes: 6},
+	}
+	if !reflect.DeepEqual(saved.VoiceNotes, want) {
+		t.Errorf("voice notes = %+v, want %+v", saved.VoiceNotes, want)
+	}
+	if saved.Previews == nil || len(saved.Previews) != 0 {
+		t.Errorf("previews = %#v, want an empty list", saved.Previews)
+	}
+	folder := s.FolderPath("M-1")
+	if got := readString(t, filepath.Join(folder, "voice-1.webm")); got != "first audio" {
+		t.Errorf("voice-1.webm = %q", got)
+	}
+	if got := readString(t, filepath.Join(folder, "voice-2.ogg")); got != "second" {
+		t.Errorf("voice-2.ogg = %q", got)
+	}
+	if left := uploadFiles(t, s); len(left) != 0 {
+		t.Errorf("upload files left: %v", left)
+	}
+	got, err := s.Get("M-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, saved) {
+		t.Errorf("Get = %+v, want %+v", got, saved)
+	}
+	list, err := s.List("")
+	if err != nil || len(list) != 1 || !reflect.DeepEqual(list[0], saved) {
+		t.Errorf("List = %+v, %v", list, err)
+	}
+}
+
+func TestMarkFilesNeverListAttachments(t *testing.T) {
+	s := newStore(t)
+	mustCreate(t, s, elementBody)
+	if _, err := s.Create(decoded(t, boxBody), mustUpload(t, s, "x", ".m4a")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"M-1", "M-2"} {
+		data := readString(t, s.Path(id))
+		if strings.Contains(data, "voice_notes") || strings.Contains(data, "previews") {
+			t.Errorf("%s.json lists attachments:\n%s", id, data)
+		}
+	}
+	m, err := s.Get("M-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.VoiceNotes == nil || len(m.VoiceNotes) != 0 || m.Previews == nil || len(m.Previews) != 0 {
+		t.Errorf("a mark without a folder should have empty lists: %#v %#v", m.VoiceNotes, m.Previews)
+	}
+}
+
+func TestCreateMovesVoiceNotesBeforePublishing(t *testing.T) {
+	s := newStore(t)
+	a := mustUpload(t, s, "a", ".webm")
+	b := mustUpload(t, s, "b", ".webm")
+	var folderAtPublish []string
+	steps := setFailpoint(t)
+	Failpoint = func(step string) error {
+		*steps = append(*steps, step)
+		if step == "write:M-1.json" {
+			entries, _ := os.ReadDir(s.FolderPath("M-1"))
+			for _, e := range entries {
+				folderAtPublish = append(folderAtPublish, e.Name())
+			}
+		}
+		return nil
+	}
+	if _, err := s.Create(decoded(t, elementBody), a, b); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(folderAtPublish, []string{"voice-1.webm", "voice-2.webm"}) {
+		t.Errorf("folder when the mark file was written: %v", folderAtPublish)
+	}
+	want := []string{"write:.highest", "folder-check", "voice-rename", "voice-rename", "read-back", "write:M-1.json", "publish-sync"}
+	if !reflect.DeepEqual(*steps, want) {
+		t.Errorf("steps = %v, want %v", *steps, want)
+	}
+}
+
+func TestUploadIsSyncedAndClosedBeforeItIsMoved(t *testing.T) {
+	s := newStore(t)
+	steps := setFailpoint(t)
+	u := mustUpload(t, s, "a", ".webm")
+	if _, err := s.Create(decoded(t, elementBody), u); err != nil {
+		t.Fatal(err)
+	}
+	i, j := slices.Index(*steps, "upload-sync"), slices.Index(*steps, "upload-close")
+	k := slices.Index(*steps, "voice-rename")
+	if i < 0 || j < i || k < j {
+		t.Errorf("steps = %v, want upload-sync, upload-close, then voice-rename", *steps)
+	}
+}
+
+func TestUploadSyncOrCloseFailureSavesNothing(t *testing.T) {
+	for _, step := range []string{"upload-sync", "upload-close"} {
+		t.Run(step, func(t *testing.T) {
+			s := newStore(t)
+			setFailpoint(t, step)
+			if _, err := s.WriteUpload(strings.NewReader("audio"), ".webm"); err == nil {
+				t.Fatal("WriteUpload succeeded")
+			}
+			if left := uploadFiles(t, s); len(left) != 0 {
+				t.Errorf("upload files left: %v", left)
+			}
+		})
+	}
+}
+
+func TestWriteUploadLimits(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.WriteUpload(strings.NewReader(""), ".webm"); !errors.Is(err, ErrVoiceEmpty) {
+		t.Errorf("empty: %v, want ErrVoiceEmpty", err)
+	}
+	if _, err := s.WriteUpload(io.LimitReader(zeros{}, MaxVoiceBytes+1), ".webm"); !errors.Is(err, ErrVoiceTooLarge) {
+		t.Errorf("too large: %v, want ErrVoiceTooLarge", err)
+	}
+	if left := uploadFiles(t, s); len(left) != 0 {
+		t.Errorf("upload files left: %v", left)
+	}
+	u, err := s.WriteUpload(io.LimitReader(zeros{}, MaxVoiceBytes), ".webm")
+	if err != nil {
+		t.Fatalf("exactly 50 MiB: %v", err)
+	}
+	if info, err := os.Stat(u.Path); err != nil || info.Size() != MaxVoiceBytes {
+		t.Errorf("upload file: %v, %v", info, err)
+	}
+	os.Remove(u.Path)
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func TestNewUploadCreatesMissingMarksDir(t *testing.T) {
+	s := New(t.TempDir())
+	u, err := s.WriteUpload(strings.NewReader("a"), ".webm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(s.Dir()); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("marks dir: %v, %v", info, err)
+	}
+	saved, err := s.Create(decoded(t, elementBody), u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ID != "M-1" || len(saved.VoiceNotes) != 1 {
+		t.Errorf("saved = %+v", saved)
+	}
+}
+
+// makeOrphan makes the folder M-<n>/ with a voice note and a preview, but no
+// mark file.
+func makeOrphan(t *testing.T, s *Store, id string) {
+	t.Helper()
+	folder := s.FolderPath(id)
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"voice-1.webm": "old audio", "preview-1.json": "{}"} {
+		if err := os.WriteFile(filepath.Join(folder, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestOrphanFolderNumberIsNeverReused(t *testing.T) {
+	t.Run("without voice notes", func(t *testing.T) {
+		s := newStore(t)
+		mustCreate(t, s, elementBody)
+		makeOrphan(t, s, "M-5")
+		m := mustCreate(t, s, elementBody)
+		if m.ID != "M-6" || len(m.VoiceNotes) != 0 || len(m.Previews) != 0 {
+			t.Errorf("new mark = %s with %v %v, want M-6 with nothing", m.ID, m.VoiceNotes, m.Previews)
+		}
+		list, err := s.List("")
+		if err != nil || ids(list) != "M-1,M-6" {
+			t.Errorf("List = %s, %v", ids(list), err)
+		}
+		if _, err := s.Get("M-5"); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Get(M-5) = %v, want ErrNotFound", err)
+		}
+	})
+	t.Run("with voice notes", func(t *testing.T) {
+		s := newStore(t)
+		mustCreate(t, s, elementBody)
+		makeOrphan(t, s, "M-5")
+		m, err := s.Create(decoded(t, elementBody), mustUpload(t, s, "new one", ".webm"), mustUpload(t, s, "new two", ".webm"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []VoiceNote{
+			{Number: 1, File: "voice-1.webm", Type: "audio/webm", Bytes: 7},
+			{Number: 2, File: "voice-2.webm", Type: "audio/webm", Bytes: 7},
+		}
+		if m.ID != "M-6" || !reflect.DeepEqual(m.VoiceNotes, want) || len(m.Previews) != 0 {
+			t.Errorf("new mark = %s with %+v %v", m.ID, m.VoiceNotes, m.Previews)
+		}
+		for i, name := range []string{"voice-1.webm", "voice-2.webm"} {
+			if got := readString(t, filepath.Join(s.FolderPath("M-6"), name)); got != []string{"new one", "new two"}[i] {
+				t.Errorf("%s = %q", name, got)
+			}
+		}
+		if got := readString(t, filepath.Join(s.FolderPath("M-5"), "voice-1.webm")); got != "old audio" {
+			t.Errorf("orphan folder changed: %q", got)
+		}
+	})
+}
+
+func TestCreateRefusesAFolderThatAppears(t *testing.T) {
+	s := newStore(t)
+	u := mustUpload(t, s, "a", ".webm")
+	Failpoint = func(step string) error {
+		if step == "folder-check" {
+			makeOrphan(t, s, "M-1")
+		}
+		return nil
+	}
+	t.Cleanup(func() { Failpoint = nil })
+	if _, err := s.Create(decoded(t, elementBody), u); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("Create error = %v, want one about the existing folder", err)
+	}
+	Failpoint = nil
+	if exists(s.Path("M-1")) {
+		t.Error("M-1.json was written")
+	}
+	if got := readString(t, filepath.Join(s.FolderPath("M-1"), "voice-1.webm")); got != "old audio" {
+		t.Errorf("existing folder changed: %q", got)
+	}
+	if left := uploadFiles(t, s); len(left) != 0 {
+		t.Errorf("upload files left: %v", left)
+	}
+	if m := mustCreate(t, s, elementBody); m.ID != "M-2" {
+		t.Errorf("next mark = %s, want M-2", m.ID)
+	}
+}
+
+func TestCreateFailureBeforePublishSavesNothing(t *testing.T) {
+	for _, step := range []string{"voice-rename#2", "read-back", "write:M-1.json"} {
+		t.Run(step, func(t *testing.T) {
+			s := newStore(t)
+			a := mustUpload(t, s, "a", ".webm")
+			b := mustUpload(t, s, "b", ".webm")
+			renames := 0
+			Failpoint = func(got string) error {
+				if got == "voice-rename" {
+					renames++
+					got += "#" + string(rune('0'+renames))
+				}
+				if got == step {
+					return errors.New("injected")
+				}
+				return nil
+			}
+			t.Cleanup(func() { Failpoint = nil })
+			if m, err := s.Create(decoded(t, elementBody), a, b); err == nil || m != nil {
+				t.Fatalf("Create = %v, %v; want an error", m, err)
+			}
+			Failpoint = nil
+			if exists(s.Path("M-1")) || exists(s.FolderPath("M-1")) {
+				t.Error("M-1.json or M-1/ was left")
+			}
+			if left := uploadFiles(t, s); len(left) != 0 {
+				t.Errorf("upload files left: %v", left)
+			}
+			if exists(filepath.Join(s.Dir(), ".M-1.json.tmp")) {
+				t.Error("temporary mark file was left")
+			}
+			if m := mustCreate(t, s, elementBody); m.ID != "M-2" {
+				t.Errorf("next mark = %s, want M-2", m.ID)
+			}
+		})
+	}
+}
+
+func TestCreateCleanupFailureNamesTheFolder(t *testing.T) {
+	s := newStore(t)
+	u := mustUpload(t, s, "a", ".webm")
+	setFailpoint(t, "write:M-1.json", "cleanup")
+	_, err := s.Create(decoded(t, elementBody), u)
+	if err == nil || !strings.Contains(err.Error(), s.FolderPath("M-1")) {
+		t.Fatalf("Create error = %v, want one naming the folder", err)
+	}
+	Failpoint = nil
+	if !exists(s.FolderPath("M-1")) {
+		t.Fatal("folder should have been left")
+	}
+	if _, err := s.Get("M-1"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get(M-1) = %v, want ErrNotFound", err)
+	}
+	list, err := s.List("")
+	if err != nil || len(list) != 0 {
+		t.Errorf("List = %s, %v; want nothing", ids(list), err)
+	}
+	if m := mustCreate(t, s, elementBody); m.ID != "M-2" {
+		t.Errorf("next mark = %s, want M-2", m.ID)
+	}
+}
+
+func TestCreateUnconfirmedAfterPublish(t *testing.T) {
+	s := newStore(t)
+	u := mustUpload(t, s, "audio", ".webm")
+	setFailpoint(t, "publish-sync")
+	saved, err := s.Create(decoded(t, elementBody), u)
+	if !errors.Is(err, ErrUnconfirmed) || !strings.Contains(err.Error(), "mark M-1 was saved but not confirmed on disk") {
+		t.Fatalf("Create error = %v, want ErrUnconfirmed naming M-1", err)
+	}
+	if saved == nil || saved.ID != "M-1" || len(saved.VoiceNotes) != 1 {
+		t.Fatalf("saved = %+v, want M-1 with its voice note", saved)
+	}
+	Failpoint = nil
+	got, err := s.Get("M-1")
+	if err != nil || len(got.VoiceNotes) != 1 {
+		t.Errorf("Get = %+v, %v", got, err)
+	}
+}
+
+// Once the mark file is published, a failing step must not lose the saved
+// mark, so the only step left after publication is the final fsync.
+func TestCreateOnlySyncsAfterPublish(t *testing.T) {
+	s := newStore(t)
+	u := mustUpload(t, s, "audio", ".webm")
+	var steps []string
+	Failpoint = func(step string) error {
+		steps = append(steps, step)
+		return nil
+	}
+	t.Cleanup(func() { Failpoint = nil })
+	if _, err := s.Create(decoded(t, elementBody), u); err != nil {
+		t.Fatal(err)
+	}
+	for i, step := range steps {
+		if step == "write:M-1.json" {
+			if after := steps[i+1:]; len(after) != 1 || after[0] != "publish-sync" {
+				t.Fatalf("steps after publication = %v, want [publish-sync]", after)
+			}
+			return
+		}
+	}
+	t.Fatalf("steps = %v, want write:M-1.json", steps)
+}
+
+func TestFolderIgnoresOtherFiles(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Create(decoded(t, elementBody), mustUpload(t, s, "a", ".webm")); err != nil {
+		t.Fatal(err)
+	}
+	folder := s.FolderPath("M-1")
+	for _, name := range []string{"voice-01.webm", "voice-0.webm", "voice-2.wav", "voice-x.ogg", ".upload-1", "voice-3.webm.tmp", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(folder, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(folder, "voice-4.webm"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.Get("M-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.VoiceNotes) != 1 || m.VoiceNotes[0].File != "voice-1.webm" {
+		t.Errorf("voice notes = %+v", m.VoiceNotes)
+	}
+}
+
+func TestUploadFilesInMarksDirAreIgnored(t *testing.T) {
+	s := newStore(t)
+	mustCreate(t, s, elementBody)
+	writeMarksFile(t, s, ".upload-123", "partial audio")
+	list, err := s.List("")
+	if err != nil || ids(list) != "M-1" {
+		t.Errorf("List = %s, %v", ids(list), err)
+	}
+	if m := mustCreate(t, s, elementBody); m.ID != "M-2" {
+		t.Errorf("next mark = %s, want M-2", m.ID)
+	}
+	if !exists(filepath.Join(s.Dir(), ".upload-123")) {
+		t.Error("an upload file left by a crash must not be removed")
+	}
+}
+
+func TestDeleteRemovesMarkFileThenFolder(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Create(decoded(t, elementBody), mustUpload(t, s, "a", ".webm")); err != nil {
+		t.Fatal(err)
+	}
+	var markGoneAtFolderRemoval bool
+	steps := setFailpoint(t)
+	Failpoint = func(step string) error {
+		*steps = append(*steps, step)
+		if step == "delete-folder" {
+			markGoneAtFolderRemoval = !exists(s.Path("M-1"))
+		}
+		return nil
+	}
+	if err := s.Delete("M-1"); err != nil {
+		t.Fatal(err)
+	}
+	if !markGoneAtFolderRemoval {
+		t.Error("the folder was removed before the mark file")
+	}
+	if !reflect.DeepEqual(*steps, []string{"delete-sync", "delete-folder"}) {
+		t.Errorf("steps = %v", *steps)
+	}
+	if exists(s.Path("M-1")) || exists(s.FolderPath("M-1")) {
+		t.Error("M-1.json or M-1/ is still there")
+	}
+}
+
+func TestDeleteUnconfirmedKeepsFolder(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Create(decoded(t, elementBody), mustUpload(t, s, "a", ".webm"), mustUpload(t, s, "b", ".ogg")); err != nil {
+		t.Fatal(err)
+	}
+	markFile := readString(t, s.Path("M-1"))
+	setFailpoint(t, "delete-sync")
+	err := s.Delete("M-1")
+	if !errors.Is(err, ErrUnconfirmed) || !strings.Contains(err.Error(), "mark M-1 was deleted but not confirmed on disk; its folder M-1/ was kept") {
+		t.Fatalf("Delete error = %v", err)
+	}
+	Failpoint = nil
+	for _, name := range []string{"voice-1.webm", "voice-2.ogg"} {
+		if !exists(filepath.Join(s.FolderPath("M-1"), name)) {
+			t.Errorf("%s was removed", name)
+		}
+	}
+	if _, err := s.Get("M-1"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get(M-1) = %v, want ErrNotFound", err)
+	}
+	// A crash that brings the mark file back brings the whole mark back.
+	writeMarksFile(t, s, "M-1.json", markFile)
+	m, err := s.Get("M-1")
+	if err != nil || len(m.VoiceNotes) != 2 {
+		t.Errorf("restored mark = %+v, %v", m, err)
+	}
+}
+
+func TestCreateWithoutVoiceNotesMakesNoFolder(t *testing.T) {
+	s := newStore(t)
+	mustCreate(t, s, elementBody)
+	if exists(s.FolderPath("M-1")) {
+		t.Error("a mark without voice notes got a folder")
+	}
+}

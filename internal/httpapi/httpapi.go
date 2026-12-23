@@ -6,20 +6,32 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/vacuumware/gmark/internal/config"
 	"github.com/vacuumware/gmark/internal/marks"
 	"github.com/vacuumware/gmark/internal/notify"
 )
 
-// MaxBodySize is the largest accepted POST /marks body, in bytes.
+// MaxBodySize is the largest accepted POST /marks JSON body, and the largest
+// mark part of a multipart body, in bytes.
 const MaxBodySize = 64 << 10
+
+// MaxVoiceNotes is the most voice notes one POST /marks may carry.
+const MaxVoiceNotes = 10
+
+// UploadTimeout replaces the server's read and write timeouts for requests
+// that carry voice notes.
+const UploadTimeout = 10 * time.Minute
 
 // TokenHeader is the request header that carries the token.
 const TokenHeader = "X-Gmark-Token"
@@ -163,7 +175,13 @@ func (h *handler) tokenForBodyCheck() (string, bool) {
 	return current, true
 }
 
+// createMark saves a mark sent as JSON, or as multipart/form-data with the
+// mark first and then its voice notes.
 func (h *handler) createMark(w http.ResponseWriter, r *http.Request, token string) {
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt == "multipart/form-data" {
+		h.createMarkWithVoice(w, r, token)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodySize))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
@@ -174,16 +192,117 @@ func (h *handler) createMark(w http.ResponseWriter, r *http.Request, token strin
 		writeError(w, http.StatusBadRequest, "cannot read body")
 		return
 	}
+	m, status, msg := decodeMark(body, token)
+	if m == nil {
+		writeError(w, status, msg)
+		return
+	}
+	h.saveMark(w, *m)
+}
+
+// createMarkWithVoice reads the multipart body as a stream. The mark part is
+// checked before any audio is read, and each voice part goes straight to a
+// synced upload file, so audio is never held in memory.
+func (h *handler) createMarkWithVoice(w http.ResponseWriter, r *http.Request, token string) {
+	extendDeadlines(w, true)
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "cannot read multipart body")
+		return
+	}
+	part, err := mr.NextPart()
+	if err != nil || part.FormName() != "mark" {
+		writeError(w, http.StatusBadRequest, `the first part must be named "mark"`)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(part, MaxBodySize+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "cannot read the mark part")
+		return
+	}
+	if len(body) > MaxBodySize {
+		writeError(w, http.StatusRequestEntityTooLarge, "the mark part is larger than 64 KiB")
+		return
+	}
+	m, status, msg := decodeMark(body, token)
+	if m == nil {
+		writeError(w, status, msg)
+		return
+	}
+
+	var uploads []marks.Upload
+	defer func() {
+		for _, u := range uploads {
+			os.Remove(u.Path) // Create has already moved or removed saved ones
+		}
+	}()
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "cannot read multipart body")
+			return
+		}
+		if part.FormName() != "voice" {
+			writeError(w, http.StatusBadRequest, `parts after "mark" must be named "voice"`)
+			return
+		}
+		if len(uploads) == MaxVoiceNotes {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("a mark can be saved with at most %d voice notes", MaxVoiceNotes))
+			return
+		}
+		ext, ok := marks.VoiceExt(part.Header.Get("Content-Type"))
+		if !ok {
+			writeError(w, http.StatusUnsupportedMediaType, "voice notes must be audio/webm, audio/ogg, or audio/mp4")
+			return
+		}
+		u, err := h.store.WriteUpload(part, ext)
+		switch {
+		case errors.Is(err, marks.ErrVoiceTooLarge):
+			writeError(w, http.StatusRequestEntityTooLarge, "voice note is larger than 50 MiB")
+			return
+		case errors.Is(err, marks.ErrVoiceEmpty):
+			writeError(w, http.StatusBadRequest, "voice note is empty")
+			return
+		case err != nil:
+			h.log.Printf("cannot store voice note: %v", err)
+			writeError(w, http.StatusInternalServerError, "cannot store voice note")
+			return
+		}
+		uploads = append(uploads, u)
+	}
+	if len(uploads) == 0 {
+		writeError(w, http.StatusBadRequest, `a multipart body needs at least one "voice" part`)
+		return
+	}
+	h.saveMark(w, *m, uploads...)
+}
+
+// decodeMark validates a mark body and refuses one that contains the token.
+// On failure it returns nil with the status and message to send.
+func decodeMark(body []byte, token string) (*marks.Mark, int, string) {
 	m, err := marks.Decode(body)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+		return nil, http.StatusBadRequest, err.Error()
 	}
 	if token != "" && containsToken(body, token) {
-		writeError(w, http.StatusBadRequest, "body must not contain the gmark token")
+		return nil, http.StatusBadRequest, "body must not contain the gmark token"
+	}
+	return m, 0, ""
+}
+
+// saveMark creates the mark and runs notify once it is confirmed on disk. A
+// mark that was saved but not confirmed gets a 500 that names it, and no
+// notify.
+func (h *handler) saveMark(w http.ResponseWriter, m marks.Mark, voices ...marks.Upload) {
+	saved, err := h.store.Create(m, voices...)
+	if errors.Is(err, marks.ErrUnconfirmed) && saved != nil {
+		h.log.Printf("%v", err)
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("mark %s was saved but not confirmed on disk", saved.ID))
 		return
 	}
-	saved, err := h.store.Create(*m)
 	if err != nil {
 		h.log.Printf("cannot save mark: %v", err)
 		writeError(w, http.StatusInternalServerError, "cannot save mark")
@@ -191,6 +310,21 @@ func (h *handler) createMark(w http.ResponseWriter, r *http.Request, token strin
 	}
 	h.startNotify(saved.ID)
 	writeJSON(w, http.StatusCreated, saved)
+}
+
+// extendDeadlines gives a voice upload or download UploadTimeout from now,
+// so a long voice note can cross a slow phone connection. The server's
+// write deadline starts when the request headers are read, so an upload
+// extends both deadlines or its reply would fail.
+func extendDeadlines(w http.ResponseWriter, read bool) {
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(UploadTimeout)
+	// Errors mean the writer has no deadlines to extend, as in tests with
+	// httptest.ResponseRecorder.
+	if read {
+		_ = rc.SetReadDeadline(deadline)
+	}
+	_ = rc.SetWriteDeadline(deadline)
 }
 
 func (h *handler) startNotify(id string) {

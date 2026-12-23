@@ -65,7 +65,7 @@ func decoded(t *testing.T, body string) Mark {
 	return *m
 }
 
-func mustCreate(t *testing.T, s *Store, body string) *Mark {
+func mustCreate(t *testing.T, s *Store, body string) *Saved {
 	t.Helper()
 	m, err := s.Create(decoded(t, body))
 	if err != nil {
@@ -90,7 +90,7 @@ func readHighestFile(t *testing.T, s *Store) string {
 	return string(data)
 }
 
-func ids(list []*Mark) string {
+func ids(list []*Saved) string {
 	var out []string
 	for _, m := range list {
 		out = append(out, m.ID)
@@ -121,7 +121,7 @@ func TestMarkFileIsPrettyJSONMatchingTheMark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, _ := json.MarshalIndent(m, "", "  ")
+	want, _ := json.MarshalIndent(m.Mark, "", "  ")
 	if !bytes.Equal(data, append(want, '\n')) {
 		t.Errorf("mark file is not the pretty-printed mark:\n%s", data)
 	}

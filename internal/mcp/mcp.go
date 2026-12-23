@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 
@@ -105,12 +106,12 @@ var tools = []tool{
 	},
 	{
 		Name:        "get_mark",
-		Description: "Get one gmark mark by ID: page, element or box, viewport, screen, and browser details.",
+		Description: "Get one gmark mark by ID: page, element or box, viewport, screen, browser details, and its voice notes with the absolute path of each audio file.",
 		InputSchema: idInput,
 	},
 	{
 		Name:        "delete_mark",
-		Description: "Delete one gmark mark by ID. Its number is never reused.",
+		Description: "Delete one gmark mark by ID, with its voice notes and previews. Its number is never reused.",
 		InputSchema: idInput,
 	},
 }
@@ -279,6 +280,11 @@ func (s *Server) listMarks(args json.RawMessage) toolResult {
 	if err != nil {
 		return toolError(err.Error())
 	}
+	for _, m := range list {
+		if err := s.addPaths(m); err != nil {
+			return toolError(err.Error())
+		}
+	}
 	return jsonResult(list)
 }
 
@@ -291,7 +297,23 @@ func (s *Server) getMark(args json.RawMessage) toolResult {
 	if err != nil {
 		return toolError(storeMessage(id, err))
 	}
+	if err := s.addPaths(m); err != nil {
+		return toolError(err.Error())
+	}
 	return jsonResult(m)
+}
+
+// addPaths sets the absolute path of each voice note, so a local agent can
+// open the audio. Only MCP results carry paths.
+func (s *Server) addPaths(m *marks.Saved) error {
+	for i := range m.VoiceNotes {
+		path, err := filepath.Abs(filepath.Join(s.store.FolderPath(m.ID), m.VoiceNotes[i].File))
+		if err != nil {
+			return fmt.Errorf("cannot resolve the path of %s/%s: %v", m.ID, m.VoiceNotes[i].File, err)
+		}
+		m.VoiceNotes[i].Path = path
+	}
+	return nil
 }
 
 func (s *Server) deleteMark(args json.RawMessage) toolResult {

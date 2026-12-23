@@ -38,7 +38,14 @@ function startSite(getGmarkBase) {
   });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
-      resolve({ origin: `http://127.0.0.1:${server.address().port}`, close: () => server.close() });
+      const port = server.address().port;
+      resolve({
+        origin: `http://127.0.0.1:${port}`,
+        // The same site under a host name mapped to 127.0.0.1, which is not a
+        // secure context (playwright.config.js).
+        insecureOrigin: `http://gmark-insecure.test:${port}`,
+        close: () => server.close()
+      });
     });
   });
 }
@@ -78,7 +85,7 @@ const test = base.test.extend({
     gmarkBase = `http://127.0.0.1:${port}`;
     fs.writeFileSync(
       path.join(dataDir, "config.json"),
-      JSON.stringify({ listen: `127.0.0.1:${port}`, origins: [site.origin], ...gmConfig })
+      JSON.stringify({ listen: `127.0.0.1:${port}`, origins: [site.origin, site.insecureOrigin], ...gmConfig })
     );
     const token = tokenFromLinks(gmarkCLI(dataDir, "link"));
     const proc = spawn(process.env.GMARK_BIN, ["serve", "--data", dataDir], { stdio: ["ignore", "ignore", "pipe"] });
@@ -94,6 +101,7 @@ const test = base.test.extend({
       dataDir,
       // url returns the site URL for a page, with an enable fragment if tok is given.
       url: (page = "index.html", tok) => `${site.origin}/${page}${tok ? `#gmark=${tok}` : ""}`,
+      insecureUrl: (page = "index.html", tok) => `${site.insecureOrigin}/${page}${tok ? `#gmark=${tok}` : ""}`,
       rotate: () => tokenFromLinks(gmarkCLI(dataDir, "token", "rotate")),
       // marks returns the saved mark files, ordered by number.
       marks: () =>
@@ -103,6 +111,13 @@ const test = base.test.extend({
           .sort((a, b) => parseInt(a.slice(2)) - parseInt(b.slice(2)))
           .map((f) => JSON.parse(fs.readFileSync(path.join(marksDir, f), "utf8"))),
       markFile: (id) => fs.readFileSync(path.join(marksDir, `${id}.json`), "utf8"),
+      // voiceFiles returns the voice note file names in a mark's folder.
+      voiceFiles: (id) => {
+        const dir = path.join(marksDir, id);
+        return fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.startsWith("voice-")).sort() : [];
+      },
+      // entries returns every name in the marks directory.
+      entries: () => (fs.existsSync(marksDir) ? fs.readdirSync(marksDir).sort() : []),
       deleteMark: (id) => fs.rmSync(path.join(marksDir, `${id}.json`)),
       stderr: () => stderr
     };
