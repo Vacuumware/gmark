@@ -23,17 +23,22 @@ function freePort() {
 }
 
 // startSite serves tests/browser/pages, with {{GMARK}} replaced by the gmark
-// server's base URL.
+// server's base URL. csp.html comes with a Content-Security-Policy that
+// blocks inline styles and eval, as strict sites send.
 function startSite(getGmarkBase) {
   const server = http.createServer((req, res) => {
-    const name = new URL(req.url, "http://x").pathname.slice(1) || "index.html";
-    const file = path.join(PAGES, path.basename(name));
+    const name = path.basename(new URL(req.url, "http://x").pathname.slice(1) || "index.html");
+    const file = path.join(PAGES, name);
     if (!fs.existsSync(file)) {
       res.writeHead(404).end("not found");
       return;
     }
     const body = fs.readFileSync(file, "utf8").replaceAll("{{GMARK}}", getGmarkBase());
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    const headers = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" };
+    if (name === "csp.html") {
+      headers["Content-Security-Policy"] = `style-src 'self'; script-src 'self' ${getGmarkBase()}`;
+    }
+    res.writeHead(200, headers);
     res.end(body);
   });
   return new Promise((resolve) => {

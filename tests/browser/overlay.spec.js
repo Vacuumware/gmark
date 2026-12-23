@@ -2065,9 +2065,15 @@ const PREVIEW_RED = "rgb(255, 0, 0)";
 const targetBackground = (page) =>
   page.evaluate(() => getComputedStyle(document.getElementById("target")).backgroundColor);
 
-// previewStyles returns the data-gmark-preview names of the preview <style>
-// elements in the document, in document order.
+// previewStyles returns the names of the preview style sheets on
+// document.adoptedStyleSheets, in order.
 const previewStyles = (page) =>
+  page.evaluate(() => document.adoptedStyleSheets.filter((s) => s.gmarkPreview).map((s) => s.gmarkPreview));
+
+// previewStyleElements returns the data-gmark-preview names of the preview
+// <style> elements in the document, in document order. The overlay uses them
+// only where constructed style sheets are not available.
+const previewStyleElements = (page) =>
   page.evaluate(() =>
     Array.from(document.querySelectorAll("style[data-gmark-preview]")).map((s) => s.getAttribute("data-gmark-preview"))
   );
@@ -2099,11 +2105,13 @@ test.describe("agent previews", () => {
     expect(p).toMatchObject({ schema_version: 1, number: 1, order: 1 });
     await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
     expect(await previewStyles(page)).toEqual(["M-1/1"]);
-    const style = await page.evaluate(() => {
-      const s = document.querySelector("style[data-gmark-preview]");
-      return { inHead: s.parentNode === document.head, last: document.head.lastElementChild === s, css: s.textContent };
+    const sheet = await page.evaluate(() => {
+      const list = document.adoptedStyleSheets;
+      const s = list[list.length - 1];
+      return { name: s.gmarkPreview, css: Array.from(s.cssRules, (r) => r.cssText).join("\n") };
     });
-    expect(style).toEqual({ inHead: true, last: true, css: "#target { background: green; }" });
+    expect(sheet).toEqual({ name: "M-1/1", css: "#target { background: green; }" });
+    expect(await previewStyleElements(page)).toEqual([]);
     expect(await page.evaluate(() => window.sameLoad)).toBe(true);
 
     // The open menu lists the new proposal.
@@ -2200,6 +2208,63 @@ test.describe("agent previews", () => {
     await waitForMarks(gm, 2);
     await waitIdle(page);
     await expect(badges(page)).toHaveText(["1", "2"]);
+  });
+
+  test("a CSS preview shows on a page whose CSP blocks inline styles and eval, and leaves with its mark", async ({ page, gm }) => {
+    await open(page, gm, "csp.html");
+    // The policy really drops inline styles on this page.
+    const inline = await page.evaluate(() => {
+      const s = document.createElement("style");
+      s.textContent = "#target { background: rgb(0, 0, 255); }";
+      document.head.appendChild(s);
+      const blue = getComputedStyle(document.getElementById("target")).backgroundColor === "rgb(0, 0, 255)";
+      s.remove();
+      return blue;
+    });
+    expect(inline).toBe(false);
+
+    await arm(page);
+    const c = await center(page, "#target");
+    await page.mouse.click(c.x, c.y);
+    await confirm(page);
+    await waitForMarks(gm, 1);
+    await waitIdle(page);
+    const before = await targetBackground(page);
+    expect(before).not.toBe(GREEN);
+
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+    expect(await previewStyles(page)).toEqual(["M-1/1"]);
+    expect(await previewStyleElements(page)).toEqual([]);
+
+    // Without 'unsafe-eval' a script preview cannot run, and says so.
+    propose(gm, "M-1", "rename", { script: 'document.getElementById("target").textContent = "Go Pro";' });
+    await expect(message(page)).toHaveText("preview M-1/2 failed");
+    await expect(page.locator("#target")).toHaveText("Choose Pro");
+    expect(await targetBackground(page)).toBe(GREEN);
+
+    await openMenu(page);
+    await bin(page).click();
+    await bin(page).click();
+    await waitIdle(page);
+    await expect(badges(page)).toHaveCount(0);
+    expect(await previewStyles(page)).toEqual([]);
+    expect(await targetBackground(page)).toBe(before);
+  });
+
+  test("without constructed style sheets, previews fall back to <style> elements at the end of the head", async ({ page, gm }) => {
+    await page.addInitScript(() => delete Document.prototype.adoptedStyleSheets);
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    propose(gm, "M-1", "red", { css: "#target { background: red; }" });
+    await expect.poll(() => previewStyleElements(page), { timeout: 3000 }).toEqual(["M-1/1", "M-1/2"]);
+    expect(await targetBackground(page)).toBe(PREVIEW_RED);
+    expect(await page.evaluate(() => document.head.lastElementChild.getAttribute("data-gmark-preview"))).toBe("M-1/2");
+
+    gm.mcp("delete_mark", { id: "M-1" });
+    await expect(badges(page)).toHaveCount(0);
+    expect(await previewStyleElements(page)).toEqual([]);
+    expect(await targetBackground(page)).not.toBe(PREVIEW_RED);
   });
 });
 
@@ -2299,7 +2364,7 @@ test.describe("polling", () => {
     await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
     propose(gm, "M-1", "undo green", {
       script:
-        'window.gmRuns = (window.gmRuns || 0) + 1; document.querySelector(\'style[data-gmark-preview="M-1/1"]\').remove();'
+        'window.gmRuns = (window.gmRuns || 0) + 1; document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s.gmarkPreview !== "M-1/1");'
     });
     await expect.poll(() => page.evaluate(() => window.gmRuns), { timeout: 3000 }).toBe(1);
     expect(await previewStyles(page)).toEqual([]);

@@ -1213,16 +1213,15 @@
     }
   }
 
-  // applyPreview changes the page as the agent proposed: css as one <style>
-  // at the end of the head, so later proposals win, and script run once.
+  // applyPreview changes the page as the agent proposed: css as one style
+  // sheet after the earlier ones, so later proposals win, and script run
+  // once.
   function applyPreview(id, url, p) {
     var key = id + "/" + p.number;
     var a = { id: id, url: url, style: null, script: !!p.script, hidden: false, removed: false };
     applied[key] = a;
     if (p.css) {
-      a.style = document.createElement("style");
-      a.style.setAttribute("data-gmark-preview", key);
-      a.style.textContent = p.css;
+      a.style = previewStyle(key, p.css);
       appendStyle(a.style);
     }
     if (p.script) {
@@ -1244,16 +1243,70 @@
   function hideOtherPreviews(url) {
     Object.keys(applied).forEach(function (key) {
       var a = applied[key];
-      if (a.url === url || !a.style || !a.style.isConnected) return;
-      a.style.remove();
+      if (a.url === url || !a.style || !styleOn(a.style)) return;
+      removeStyle(a.style);
       a.hidden = true;
     });
   }
 
-  // appendStyle puts a preview style at the end of the head, or moves it
-  // there.
+  // Preview CSS goes into a constructed style sheet on
+  // document.adoptedStyleSheets, because a page Content-Security-Policy
+  // without 'unsafe-inline' in style-src drops <style> elements but not
+  // constructed sheets. Browsers without constructed sheets get a <style>
+  // element at the end of the head instead. Either way the style carries its
+  // preview name, as the sheet's gmarkPreview property or the element's
+  // data-gmark-preview attribute, so a later preview script can find it.
+  var adoptSheets =
+    "adoptedStyleSheets" in document &&
+    typeof CSSStyleSheet === "function" &&
+    "replaceSync" in CSSStyleSheet.prototype;
+
+  function previewStyle(key, css) {
+    if (adoptSheets) {
+      try {
+        var sheet = new CSSStyleSheet();
+        sheet.replaceSync(css);
+        sheet.gmarkPreview = key;
+        return sheet;
+      } catch (e) {
+        adoptSheets = false;
+      }
+    }
+    var style = document.createElement("style");
+    style.setAttribute("data-gmark-preview", key);
+    style.textContent = css;
+    return style;
+  }
+
+  function isSheet(style) {
+    return typeof CSSStyleSheet === "function" && style instanceof CSSStyleSheet;
+  }
+
+  function styleOn(style) {
+    if (isSheet(style)) return document.adoptedStyleSheets.indexOf(style) >= 0;
+    return style.isConnected;
+  }
+
+  // appendStyle puts a preview style after every other style of its kind,
+  // or moves it there. The list is assigned, not changed in place, because
+  // some browsers give out a frozen array.
   function appendStyle(style) {
-    (document.head || document.documentElement).appendChild(style);
+    if (isSheet(style)) {
+      document.adoptedStyleSheets = withoutSheet(style).concat(style);
+    } else {
+      (document.head || document.documentElement).appendChild(style);
+    }
+  }
+
+  function removeStyle(style) {
+    if (isSheet(style)) document.adoptedStyleSheets = withoutSheet(style);
+    else style.remove();
+  }
+
+  function withoutSheet(sheet) {
+    return Array.prototype.filter.call(document.adoptedStyleSheets, function (s) {
+      return s !== sheet;
+    });
   }
 
   // removePreviews removes the preview styles of a deleted mark. What a
@@ -1265,7 +1318,7 @@
       var a = applied[key];
       if (a.id !== id || a.removed) return;
       a.removed = true;
-      if (a.style) a.style.remove();
+      if (a.style) removeStyle(a.style);
       if (a.script) scripted = true;
     });
     if (scripted && ui) showMessage("reload to remove the preview of " + id, 6000);

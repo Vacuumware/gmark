@@ -360,8 +360,8 @@ Applying previews is the only way the overlay changes the page, and it does so o
 - On every page load, the first successful `GET /marks` applies every preview of every mark for this page, by `order`.
 - After that, each poll applies any preview not yet applied in this page load, by `order`. The overlay remembers which previews it has applied (by mark ID and preview number) until the page is unloaded. A preview is never applied twice in one page load.
 - Because the store gives out `order` and reads under one lock (§3.2, §3.4), a poll never returns a proposal without every earlier one. So a page that stays open ends in the same state as a reload. For example: a proposal on M-2 makes a button green, then a later proposal on M-1 makes it red. The open page and a reloaded page both show red.
-- `css`: the overlay adds one `<style>` element, with the attribute `data-gmark-preview="M-7/2"` and the CSS as its `textContent`, to the end of `document.head` (or of `<html>` if there is no head). Appending in `order` means a later proposal wins over an earlier one with the same CSS specificity.
-- `script`: run once with `new Function(script)()` inside `try`/`catch`. On error, including a page Content Security Policy that blocks it, the overlay logs `gmark: preview M-7/2 failed` and the error with `console.warn`, and shows "preview M-7/2 failed".
+- `css`: the overlay makes one constructed style sheet (`new CSSStyleSheet()`, `replaceSync(css)`), sets its `gmarkPreview` property to the preview name, such as `"M-7/2"`, and adds it to the end of `document.adoptedStyleSheets`. A page Content-Security-Policy whose `style-src` lacks `'unsafe-inline'` blocks `<style>` elements but not constructed sheets, so CSS previews show on such pages too. The list is always assigned as a new array, never changed in place. Adding in `order` means a later proposal wins over an earlier one with the same CSS specificity. Where constructed sheets are not available, the overlay instead adds one `<style>` element, with the attribute `data-gmark-preview="M-7/2"` and the CSS as its `textContent`, to the end of `document.head` (or of `<html>` if there is no head). Everything below about "styles" means whichever of the two is used.
+- `script`: run once with `new Function(script)()` inside `try`/`catch`. On error, including a page Content-Security-Policy without `'unsafe-eval'` that blocks it, the overlay logs `gmark: preview M-7/2 failed` and the error with `console.warn`, and shows "preview M-7/2 failed". Script previews do not work on such pages; CSS previews still do.
 - Previews apply only on the page whose URL matches their mark (0001 §3.3). They apply in any browser where the overlay is on for that page. So an agent that opens the page in its own browser, with the overlay enabled, sees the same previews.
 - If the page's own code redraws part of the page, it may overwrite a preview until the next reload. Preview scripts on pages that render late should wait for their elements themselves. `AGENTS-SETUP.md` says so.
 
@@ -369,12 +369,12 @@ Applying previews is the only way the overlay changes the page, and it does so o
 
 When a mark is deleted from the menu, or disappears from a poll:
 - Its outline, badge, and any open menu for it go away.
-- Its preview `<style>` elements are removed at once.
+- Its preview styles are removed at once: sheets are taken off `document.adoptedStyleSheets`, and `<style>` elements are removed.
 - If any of its applied previews had a script, the overlay shows "reload to remove the preview of M-7". Script changes cannot be undone without a reload, and gmark never reloads the page by itself.
 
 ### 6.10 Isolation
 
-0001 §7.1 still applies to the overlay's own elements. The only page changes are the preview `<style>` elements and whatever preview scripts do (§6.8). Both come from the agent's proposals.
+0001 §7.1 still applies to the overlay's own elements. The only page changes are the preview styles and whatever preview scripts do (§6.8). Both come from the agent's proposals.
 
 ## 7. Notify
 
@@ -564,6 +564,8 @@ Chromium runs with `--use-fake-ui-for-media-stream` and `--use-fake-device-for-m
   - Deleting the mark removes CSS previews at once.
   - A script preview shows the reload message.
   - A failing script shows "preview M-7/2 failed" and the overlay keeps working.
+  - On a page sent with `Content-Security-Policy: style-src 'self'; script-src 'self' <gmark origin>`, a CSS preview shows, a script preview shows "preview M-7/2 failed", and deleting the mark removes the CSS preview.
+  - Without constructed style sheets, CSS previews are `<style>` elements at the end of the head, in order, and are removed with their mark.
 - **Polling**: polling stops while the page is hidden, and a mark deleted through MCP disappears without a reload.
 
 ### 12.3 Manual check

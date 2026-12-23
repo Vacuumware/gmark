@@ -130,6 +130,8 @@ While the page is visible, the overlay checks for changes every 2 seconds, so ma
 
 An agent can show a proposed visual change on the page with the MCP tool `propose_preview`, without changing any code. A preview has a one-line summary and some `css`, a `script`, or both. The overlay applies new previews within a few seconds and reapplies all of them on every page load, in the order the agent proposed them, across all marks. Later previews win.
 
+CSS previews also work on pages whose Content-Security-Policy blocks inline styles. Script previews need `'unsafe-eval'` in the page's `script-src`; where it is missing, the overlay shows "preview M-7/2 failed".
+
 Previews stay until their mark is deleted. Deleting a mark removes its CSS previews at once; if it had a script preview, the overlay asks you to reload. When you are happy with a preview, tell the agent to apply it to the code.
 
 ## Rotate the token
