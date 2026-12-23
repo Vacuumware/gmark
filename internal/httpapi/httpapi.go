@@ -1,7 +1,9 @@
 // Package httpapi serves the overlay script and the /marks endpoints, with
 // the origin check, and the token check unless require_token is false, in
-// front of every request under /marks, voice note audio included. It also
-// serves the MCP tools at /mcp, which always requires the token.
+// front of every request under /marks, voice note audio included. It serves
+// preview scripts at /preview/<guid>.js without either check, as it serves
+// the overlay script. It also serves the MCP tools at /mcp, which always
+// requires the token.
 package httpapi
 
 import (
@@ -85,6 +87,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/gmark.js":
 		h.serveScript(w, r)
+	case strings.HasPrefix(r.URL.Path, "/preview/"):
+		h.servePreviewScript(w, r)
 	case r.URL.Path == "/marks" || strings.HasPrefix(r.URL.Path, "/marks/"):
 		h.serveMarks(w, r)
 	case r.URL.Path == "/mcp":
@@ -106,6 +110,66 @@ func (h *handler) serveScript(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Write(h.script)
 }
+
+// servePreviewScript serves the script of one preview at
+// /preview/<guid>.js, so the overlay can run it from a <script src> on pages
+// whose Content-Security-Policy blocks eval but allows the gmark origin.
+// Like /gmark.js it needs no token and has no origin check: a <script src>
+// cannot send headers, and a classic script request may send no Origin.
+// The guid is random and is given out only with the mark's previews, which
+// need the token when it is required. An unknown or malformed guid, or one
+// whose mark was deleted, is a 404.
+//
+// The script runs as the body of a function, as the proposal describes it,
+// and only while the page URL without its fragment is the one the overlay
+// put in the script element's data-gmark-url. Otherwise the element is
+// marked data-gmark-skipped: the page navigated while the script was
+// downloading, and the browser runs a loaded script before the overlay
+// hears of it. Once the body has finished without an error the element is
+// marked data-gmark-ran. A script error, from a cross-origin file, reaches
+// the page only as "Script error.", so a missing mark is how the overlay
+// tells that the preview failed.
+func (h *handler) servePreviewScript(w http.ResponseWriter, r *http.Request) {
+	guid, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/preview/"), ".js")
+	if !ok || !marks.ValidGUID(guid) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	script, err := h.store.PreviewScript(guid)
+	if errors.Is(err, marks.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "preview not found")
+		return
+	}
+	if err != nil {
+		h.log.Printf("cannot read preview: %v", err)
+		writeError(w, http.StatusInternalServerError, "cannot read preview")
+		return
+	}
+	hdr := w.Header()
+	hdr.Set("Content-Type", "text/javascript; charset=utf-8")
+	hdr.Set("Cache-Control", "no-store")
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	io.WriteString(w, previewScriptFile(script))
+}
+
+// previewScriptFile wraps a preview script as servePreviewScript describes.
+// The newline before the closing brace ends a last line that is a //
+// comment.
+func previewScriptFile(script string) string {
+	return previewScriptHead + script + previewScriptTail
+}
+
+const (
+	previewScriptHead = "if (document.currentScript && document.currentScript.getAttribute(\"data-gmark-url\") === location.origin + location.pathname + location.search) {\n" +
+		"(function () {\n"
+	previewScriptTail = "\n})();\n" +
+		"document.currentScript.setAttribute(\"data-gmark-ran\", \"\");\n" +
+		"} else if (document.currentScript) document.currentScript.setAttribute(\"data-gmark-skipped\", \"\");\n"
+)
 
 // serveMarks checks, in order: origin (403 without CORS headers), preflight
 // (204), token if required (401 with CORS headers, so the overlay can read

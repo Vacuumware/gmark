@@ -1,6 +1,7 @@
 package marks
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +28,9 @@ const (
 // Preview is one change proposed by an agent for a mark, stored as
 // M-<n>/preview-<k>.json. Number counts proposals within the mark; Order is
 // the proposal's place among all proposals in the store, and previews are
-// applied by it.
+// applied by it. GUID names a preview that has a script: the server serves
+// the script at /preview/<guid>.js, an address that reveals neither the mark
+// nor the preview number.
 type Preview struct {
 	SchemaVersion int    `json:"schema_version"`
 	Number        int    `json:"number"`
@@ -36,6 +39,7 @@ type Preview struct {
 	Summary       string `json:"summary"`
 	CSS           string `json:"css"`
 	Script        string `json:"script"`
+	GUID          string `json:"guid,omitempty"`
 }
 
 // NewPreview validates a proposal and returns it without the fields Propose
@@ -67,7 +71,8 @@ func NewPreview(summary, css, script, token string) (Preview, error) {
 
 // Propose stores p, which must come from NewPreview, as the next
 // preview-<k>.json of a saved mark. It sets schema_version, number, order,
-// and created_at, and returns the stored preview. A missing mark returns
+// and created_at, and a new guid when there is a script, and returns the
+// stored preview. A missing mark returns
 // ErrNotFound and changes nothing, as does any failure before the preview
 // file is renamed into place. After that the mark's folder and then the
 // marks directory are fsynced on every call, as in AddVoice; if either
@@ -100,8 +105,13 @@ func (s *Store) Propose(id string, p Preview) (*Preview, error) {
 			p.Number = k
 			p.Order = order + 1
 			p.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+			if p.Script != "" {
+				p.GUID, err = newGUID()
+			}
 			var data []byte
-			data, err = json.MarshalIndent(p, "", "  ")
+			if err == nil {
+				data, err = json.MarshalIndent(p, "", "  ")
+			}
 			if err == nil {
 				err = s.replaceFile(folder, previewTempName, previewName(k), append(data, '\n'))
 			}
@@ -132,6 +142,109 @@ func (s *Store) Propose(id string, p Preview) (*Preview, error) {
 		return nil, err
 	}
 	return stored, nil
+}
+
+// PreviewScript returns the script of the preview whose guid is guid, among
+// the previews of saved marks. An unknown or malformed guid, or one whose
+// mark was deleted, returns ErrNotFound.
+func (s *Store) PreviewScript(guid string) (string, error) {
+	if !ValidGUID(guid) {
+		return "", fmt.Errorf("%w: preview %q", ErrNotFound, guid)
+	}
+	list, err := s.List("")
+	if err != nil {
+		return "", err
+	}
+	for _, m := range list {
+		for _, p := range m.Previews {
+			if p.GUID == guid && p.Script != "" {
+				return p.Script, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%w: preview %s", ErrNotFound, guid)
+}
+
+// missingGUID reports whether any script preview in list has no guid.
+func missingGUID(list []*Saved) bool {
+	for _, m := range list {
+		for _, p := range m.Previews {
+			if p.Script != "" && p.GUID == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// assignGUIDs gives each script preview in list that has no guid a new one,
+// stored in its preview file. Script previews proposed before guids existed
+// get theirs this way, the first time they are read. A preview whose file
+// cannot be rewritten, as in a read-only data directory, stays without a
+// guid and is tried again on the next read. Callers hold the exclusive lock.
+func (s *Store) assignGUIDs(list []*Saved) {
+	for _, m := range list {
+		folder := s.FolderPath(m.ID)
+		for i := range m.Previews {
+			p := m.Previews[i]
+			if p.Script == "" || p.GUID != "" {
+				continue
+			}
+			guid, err := newGUID()
+			if err != nil {
+				return
+			}
+			p.GUID = guid
+			data, err := json.MarshalIndent(p, "", "  ")
+			if err != nil {
+				continue
+			}
+			if err := s.replaceFile(folder, previewTempName, previewName(p.Number), append(data, '\n')); err != nil {
+				continue
+			}
+			// The file holds the guid now. If this fsync fails and a power
+			// loss then drops the guid, the next read assigns another.
+			syncDir(folder)
+			m.Previews[i].GUID = guid
+		}
+	}
+}
+
+// newGUID returns a random version 4 UUID in lower case.
+func newGUID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("cannot make a preview guid: %v", err)
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// ValidGUID reports whether s has the form newGUID gives.
+func ValidGUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		switch {
+		case i == 8 || i == 13 || i == 18 || i == 23:
+			if c != '-' {
+				return false
+			}
+		case i == 14:
+			if c != '4' {
+				return false
+			}
+		case i == 19:
+			if !strings.ContainsRune("89ab", c) {
+				return false
+			}
+		case !strings.ContainsRune("0123456789abcdef", c):
+			return false
+		}
+	}
+	return true
 }
 
 // highestOrder returns the highest order in any preview file in any mark

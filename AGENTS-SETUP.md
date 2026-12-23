@@ -77,7 +77,7 @@ Never commit webhook addresses or secrets.
 ## 3. Rules
 
 1. Read marks only through the gmark MCP tools (`list_marks`, `get_mark`), not by opening mark files directly. Listen to the voice notes at the paths `get_mark` gives. gmark does not transcribe them. Over `/mcp` from another machine you cannot open those paths, so use stdio (or stdio over SSH) if you need the audio.
-2. Show a requested visual change straight away as a preview with `propose_preview`. Prefer `css`. A `script` runs once per page load; if the page renders late or redraws, make the script wait for its elements. On pages whose Content-Security-Policy blocks `eval`, scripts fail and only `css` works.
+2. Show a requested visual change straight away as a preview with `propose_preview`. Prefer `css`. A `script` runs once per page load; if the page renders late or redraws, make the script wait for its elements. The overlay loads the script from the gmark server, so it also runs on pages whose Content-Security-Policy blocks `eval` but allows the gmark origin. It runs as the body of a function, so `return` ends it early.
 3. Do not change the code, and do not ask the owner to refresh. The page shows new previews within a few seconds by itself.
 4. Change the code only when the owner says to apply it, in a voice note on the mark or in chat.
 5. To change or undo a preview, propose a new one. Later proposals win, across all marks. Previews stay until their mark is deleted.

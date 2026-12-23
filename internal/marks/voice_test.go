@@ -735,6 +735,11 @@ func TestReadsReturnPreviewsByNumber(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// preview-2 has a script and no guid, so the read stores a new one.
+	if len(m.Previews) != 2 || !ValidGUID(m.Previews[1].GUID) {
+		t.Fatalf("Get previews = %+v, want a guid on the script preview", m.Previews)
+	}
+	want[1].GUID = m.Previews[1].GUID
 	if !reflect.DeepEqual(m.Previews, want) {
 		t.Errorf("Get previews = %+v, want %+v", m.Previews, want)
 	}

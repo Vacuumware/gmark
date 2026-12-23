@@ -53,6 +53,36 @@ func TestProposePreviewStoresNumberAndOrder(t *testing.T) {
 	}
 }
 
+func TestScriptPreviewGUIDInEveryListing(t *testing.T) {
+	s, _ := newServer(t, "http://localhost:3000/a")
+	text, isErr := call(t, s, "propose_preview", `{"id":"M-1","summary":"Say hi","script":"document.title = 'hi'"}`)
+	if isErr {
+		t.Fatal(text)
+	}
+	guid := proposed(t, text).GUID
+	if !marks.ValidGUID(guid) {
+		t.Fatalf("propose_preview guid = %q", guid)
+	}
+	call(t, s, "propose_preview", `{"id":"M-1","summary":"Green","css":"a{}"}`)
+
+	text, _ = call(t, s, "get_mark", `{"id":"M-1"}`)
+	var m marks.Saved
+	if err := json.Unmarshal([]byte(text), &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Previews[0].GUID != guid || m.Previews[1].GUID != "" {
+		t.Errorf("get_mark previews = %+v", m.Previews)
+	}
+	text, _ = call(t, s, "list_marks", `{}`)
+	var list []marks.Saved
+	if err := json.Unmarshal([]byte(text), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Previews[0].GUID != guid {
+		t.Errorf("list_marks = %s; want guid %s", text, guid)
+	}
+}
+
 func TestProposePreviewRejectsInvalidProposals(t *testing.T) {
 	s, dir := newServer(t, "http://localhost:3000/a")
 	token, err := config.EnsureToken(dir)

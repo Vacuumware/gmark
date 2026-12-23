@@ -65,7 +65,8 @@ Constraints are unchanged: Go standard library only. The overlay stays plain Jav
   "created_at": "2026-12-23T10:00:00Z",
   "summary": "Make the Choose Pro button green",
   "css": "main > section:nth-of-type(2) > button.primary { background: #2a9d4b !important; }",
-  "script": ""
+  "script": "document.title = 'Pro';",
+  "guid": "3f2b8c1e-5d4a-4b7e-9c2f-1a6d8e0b4c57"
 }
 ```
 
@@ -74,6 +75,8 @@ Constraints are unchanged: Go standard library only. The overlay stays plain Jav
 - `script`: JavaScript that runs once per page load (§6.8). It may be empty.
 - At least one of `css` and `script` must be non-empty. Together they may be at most 64 KiB (65,536 bytes, UTF-8).
 - The server sets `schema_version`, `number`, `order`, and `created_at` (UTC, RFC 3339).
+- `guid`: set by the server only when `script` is non-empty. A random version 4 UUID in lower case, from `crypto/rand`. The script is served at `/preview/<guid>.js` (§4.7), an address that names neither the mark nor the preview number. A preview without a script has no `guid` field.
+- Script previews stored before guids existed have no `guid`. `Get` and `List` give each one a new guid the first time they read it and store it in its preview file (§3.4), so `GET /marks`, `list_marks`, and `get_mark` all do it through the same store code. Only the `guid` field is added; the other fields are kept.
 - `number` counts proposals within one mark and names the preview, as in "M-7/2".
 - `order` is the proposal's place among **all** proposals in the store, across every mark. The next proposal gets 1 plus the highest `order` in any existing preview file, chosen under the lock (§3.2). Previews are always applied by `order` (§6.8), so the result is the same live and after a reload, even when proposals on different marks change the same thing. If the mark holding the highest `order` is deleted, that value may be given again; it is still higher than every remaining proposal, so the order stays correct.
 - A proposal that contains the current token in any field is rejected, as in 0001 §6.2. If the token file is missing, there is nothing to check. If the token file exists but cannot be read or is invalid, the proposal is rejected.
@@ -88,9 +91,12 @@ Wherever a mark is returned (from `GET /marks`, the new endpoints, `list_marks`,
   { "number": 1, "file": "voice-1.webm", "type": "audio/webm", "bytes": 48211 }
 ],
 "previews": [
-  { "schema_version": 1, "number": 1, "order": 3, "created_at": "...", "summary": "...", "css": "...", "script": "" }
+  { "schema_version": 1, "number": 1, "order": 3, "created_at": "...", "summary": "...", "css": "...", "script": "" },
+  { "schema_version": 1, "number": 2, "order": 4, "created_at": "...", "summary": "...", "css": "", "script": "...", "guid": "..." }
 ]
 ```
+
+- Each script preview carries its `guid`, so the overlay can load the script (§6.8). It is never put into the notify command's arguments, environment, or message (§7).
 
 - Both are ordered by number. Within one mark, `number` and `order` rise together. Both are empty arrays when the mark has no folder.
 - In MCP results only, each voice note also has `path`, the absolute path of the file, so a local agent can open it. HTTP responses to browsers never include filesystem paths.
@@ -143,7 +149,9 @@ Removing the mark file first, and removing the folder only once that is confirme
 
 ### 3.4 Read
 
-`Get` and `List` return each mark with its `voice_notes` and `previews` (§2.4). `VoiceFile(id, k)` returns the path and media type of one voice note, or "not found".
+`Get` and `List` return each mark with its `voice_notes` and `previews` (§2.4). `VoiceFile(id, k)` returns the path and media type of one voice note, or "not found". `PreviewScript(guid)` returns the script of the preview of a saved mark with that guid, or "not found" for an unknown or malformed guid, or one whose mark was deleted; orphan folders are ignored.
+
+Missing guids (§2.3): if what `Get` or `List` read under the shared lock holds a script preview without a `guid`, they release it, take the exclusive lock, read again, and give each such preview a guid. Each preview file is rewritten as in §2.3 (`.preview.tmp`, fsync, rename), then its folder is fsynced. A preview whose file cannot be rewritten, for example in a read-only data directory, is returned without a `guid` and tried again on the next read. If the exclusive lock cannot be taken, the result of the first read is returned as it is. Reading never fails because a guid could not be stored; the overlay then reports that preview as failed (§6.8). If the lock file cannot be opened for writing, the shared lock opens it read-only, so a read-only data directory can still be read. If `marks.lock` is missing and cannot be created because its location is not writable, `Get` and `List` read without the lock and create nothing: no writer can take the lock or write marks there.
 
 `Get` and `List` now hold the same lock while reading. Without it, a reader could see a proposal on one mark but miss an earlier proposal on another mark that was written in between, and a live page would then apply them out of order. If the marks directory does not exist, they return nothing without taking the lock. The lock is held only while reading small files; audio is streamed by the HTTP handler after `VoiceFile` returns, outside the lock. This replaces 0001's rule that reads need no lock. It means every open page's 2-second poll waits for any write, and writes wait for polls. With one owner and a few open pages that cost is small, and it is accepted for previews that keep their order.
 
@@ -152,6 +160,7 @@ Removing the mark file first, and removing the folder only once that is confirme
 | Method | Path | Token | Purpose |
 |---|---|---|---|
 | GET | `/gmark.js` | no | The overlay script (as 0001). |
+| GET | `/preview/<guid>.js` | no | The script of one preview (§4.7). No origin check. |
 | POST | `/marks` | yes* | Save a new mark, optionally with voice notes. |
 | GET | `/marks?url=<page url>` | yes* | Marks for one page, with voice notes and previews. |
 | DELETE | `/marks/M-<n>` | yes* | Delete a mark, its voice notes, and its previews. |
@@ -208,6 +217,27 @@ The server's 30-second read and write timeouts (`cmd/gmark`) stay for every requ
 For these, the handler uses `http.ResponseController` to set new deadlines 10 minutes from the start of the handler, so a long voice note can upload or download over a slow phone connection:
 - The two uploads extend **both** the read and the write deadline. The server's write deadline starts when the request headers are read, so without this the `201` reply after a long upload would fail.
 - The download extends the write deadline.
+
+### 4.7 `GET /preview/<guid>.js`
+
+Serves one preview's script, so the overlay can run it with a `<script src>` (§6.8).
+- Served like `/gmark.js`: no token and no origin check, in both modes. A `<script src>` cannot send `X-Gmark-Token`, and a classic script request may send no `Origin`. The guid is random and is given out only where previews are listed (§2.4), which needs the token when it is required. The token checks on `/marks`, voice notes, and `/mcp` are unchanged.
+- `GET` and `HEAD` only; other methods get `405`.
+- `<guid>` must be a lower-case version 4 UUID. A malformed address, an unknown guid, or the guid of a deleted mark returns `404`.
+- The script is read from its `preview-<k>.json` through `PreviewScript` (§3.4); there is no separate script file.
+- Headers: `Content-Type: text/javascript; charset=utf-8`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`.
+- Body: the script as the body of a function, as `new Function` would run it. It runs only while the page URL, without its fragment, equals the `data-gmark-url` attribute the overlay put on the loading script element; otherwise the element is marked `data-gmark-skipped`. Once the function has returned without an error, the element is marked `data-gmark-ran`:
+
+  ```js
+  if (document.currentScript && document.currentScript.getAttribute("data-gmark-url") === location.origin + location.pathname + location.search) {
+  (function () {
+  <script>
+  })();
+  document.currentScript.setAttribute("data-gmark-ran", "");
+  } else if (document.currentScript) document.currentScript.setAttribute("data-gmark-skipped", "");
+  ```
+
+  The URL check is needed because the browser runs a loaded script before its `load` event, so the overlay cannot stop a script that is still downloading when the page navigates client-side. The script comes from another origin than the page, so an error in it reaches the page only as "Script error.". A load with neither attribute is how the overlay tells that the script failed, including a syntax error.
 
 ## 5. Network MCP: `POST /mcp`
 
@@ -347,7 +377,7 @@ The same cleanup runs on `pagehide`. The recorder and tracks are kept in one pla
 
 ### 6.7 Polling
 
-- While the overlay is on and the page is visible (`document.visibilityState` is `"visible"`), the overlay sends `GET /marks?url=...` every 2 seconds. It waits for the previous request to finish before starting a new one.
+- While the overlay is on and the page is visible (`document.visibilityState` is `"visible"`), the overlay sends `GET /marks?url=...` every 2 seconds. It waits for the previous request to finish, and for the previews of its reply to be applied (§6.8), before starting a new one.
 - Each reply redraws the saved marks, as on load. It never touches a draft. It also updates an open menu, applies new previews (§6.8), and handles deleted marks (§6.9).
 - So marks and previews added from another device or by the agent appear without a reload.
 - A `401` is handled as in 0001 §5.2 step 5.
@@ -361,7 +391,12 @@ Applying previews is the only way the overlay changes the page, and it does so o
 - After that, each poll applies any preview not yet applied in this page load, by `order`. The overlay remembers which previews it has applied (by mark ID and preview number) until the page is unloaded. A preview is never applied twice in one page load.
 - Because the store gives out `order` and reads under one lock (§3.2, §3.4), a poll never returns a proposal without every earlier one. So a page that stays open ends in the same state as a reload. For example: a proposal on M-2 makes a button green, then a later proposal on M-1 makes it red. The open page and a reloaded page both show red.
 - `css`: the overlay makes one constructed style sheet (`new CSSStyleSheet()`, `replaceSync(css)`), sets its `gmarkPreview` property to the preview name, such as `"M-7/2"`, and adds it to the end of `document.adoptedStyleSheets`. A page Content-Security-Policy whose `style-src` lacks `'unsafe-inline'` blocks `<style>` elements but not constructed sheets, so CSS previews show on such pages too. The list is always assigned as a new array, never changed in place. Adding in `order` means a later proposal wins over an earlier one with the same CSS specificity. Where constructed sheets are not available, the overlay instead adds one `<style>` element, with the attribute `data-gmark-preview="M-7/2"` and the CSS as its `textContent`, to the end of `document.head` (or of `<html>` if there is no head). Everything below about "styles" means whichever of the two is used.
-- `script`: run once with `new Function(script)()` inside `try`/`catch`. On error, including a page Content-Security-Policy without `'unsafe-eval'` that blocks it, the overlay logs `gmark: preview M-7/2 failed` and the error with `console.warn`, and shows "preview M-7/2 failed". Script previews do not work on such pages; CSS previews still do.
+- `script`: run once by adding a `<script src="<gmark origin>/preview/<guid>.js" data-gmark-url="<the mark's page URL>">` (§4.7) to the end of `document.head` (or of `<html>`), so the browser runs it. The overlay never uses `eval` or `new Function`. A page Content-Security-Policy that blocks `eval` but allows the gmark origin in `script-src`, as it must for `gmark.js` to load, lets script previews run.
+  - The overlay waits for the script's `load` or `error` event before applying the next preview, because inserted scripts load asynchronously. The script element is then removed.
+  - It failed if the `error` event fires (a load error or a 404), if `load` fires with neither `data-gmark-ran` nor `data-gmark-skipped` on the element (the script threw or did not parse, §4.7), or if the preview has no `guid` (§2.3). Then the overlay logs `gmark: preview M-7/2 failed` and the reason with `console.warn`, shows "preview M-7/2 failed", and goes on with the next preview.
+- A load counts as in flight until its previews are applied, so while a batch waits for a script, polls are skipped and other loads are queued (§6.7). No second batch starts, and no preview is applied twice. A preview counts as applied as soon as its script element is added, so a script never runs twice in one page load.
+- While the batch waits for a script, the page URL may change (the script navigated), or the marks may change (a mark is deleted from its menu, or another confirmed change), or the overlay may turn off. Then the batch stops after that script, and the marks are loaded again; that load applies the rest.
+- If the page URL changed while the script was still downloading, the served file does not run it and marks the element `data-gmark-skipped` (§4.7). The overlay then takes that preview back off, its style included, as if it had never been applied, stops the batch, and loads the marks again. Back on the mark's page, a later load applies it in its turn. This is not a failure and shows no message.
 - Previews apply only on the page whose URL matches their mark (0001 §3.3). They apply in any browser where the overlay is on for that page. So an agent that opens the page in its own browser, with the overlay enabled, sees the same previews.
 - If the page's own code redraws part of the page, it may overwrite a preview until the next reload. Preview scripts on pages that render late should wait for their elements themselves. `AGENTS-SETUP.md` says so.
 
@@ -374,7 +409,7 @@ When a mark is deleted from the menu, or disappears from a poll:
 
 ### 6.10 Isolation
 
-0001 §7.1 still applies to the overlay's own elements. The only page changes are the preview styles and whatever preview scripts do (§6.8). Both come from the agent's proposals.
+0001 §7.1 still applies to the overlay's own elements. The only page changes are the preview styles, the short-lived `<script>` element that loads a preview script, and whatever preview scripts do (§6.8). All come from the agent's proposals.
 
 ## 7. Notify
 
@@ -446,6 +481,7 @@ The same tools on stdio (`gmark mcp`) and on `/mcp` (§5).
 - **`/mcp`** refuses browsers (any `Origin` header) and always needs the token, even with `"require_token": false`. So turning off the browser token never lets anyone propose a script without it.
 - **The token** is never stored in proposals (§2.3) or mark files, and is never logged.
 - **Voice notes** are served only to listed origins, behind the same checks as other mark requests.
+- **Preview scripts** (§4.7) are served without the token or an origin check, like `/gmark.js`, to anyone on the tailnet who knows the guid. The guid has 122 random bits and is given out only where previews are listed, behind the usual checks. A proposal never contains the token (§2.3), and serving a script only shows code that runs in the owner's browser anyway; it cannot change anything.
 
 ## 11. Open Judgment Calls
 
@@ -485,7 +521,13 @@ The same tools on stdio (`gmark mcp`) and on `/mcp` (§5).
   - Temporary `.upload-*` files are ignored.
   - A malformed preview file is reported by name.
   - Mark files never contain `voice_notes` or `previews`.
+  - `Propose` stores a fresh version 4 `guid` for each script preview and none for a CSS-only preview. `PreviewScript` finds it, and returns "not found" for a malformed or unknown guid, after the mark is deleted, and for an orphan folder.
+  - A script preview stored without a `guid` gets one stored the first time `List` or `Get` reads it, with its other fields kept and no temporary file left; later reads return the same guid.
+  - With the mark folder, `marks/`, the data directory, and `marks.lock` made read-only, `List` and `Get` still succeed and return the preview without a `guid`; once writable again, the next `List` stores one. The same holds when `marks.lock` is missing: no `marks.lock` is created while the directory is read-only.
+  - While a writer holds the exclusive lock, `List` waits for it.
 - **HTTP**:
+  - `/preview/<guid>.js` gives `200` with the wrapped script (§4.7) and its headers, with no token and with no, a listed, or an unlisted `Origin`, with and without `"require_token": false`, and no CORS headers. `HEAD` works; `POST` gives `405`. Malformed addresses, upper-case or unknown guids, and the guid of a deleted mark give `404`.
+  - `GET /marks` gives a guid to a script preview stored without one, and that guid then serves the script.
   - Multipart `POST /marks`: `mark` must come first; zero voice parts and more than 10 voice parts are rejected; a part over 50 MiB gives `413`; an unsupported type gives `415`; on errors nothing is saved and no temporary files remain.
   - JSON `POST /marks` still works.
   - The first multipart `POST /marks` on a fresh data directory, before any mark exists, gets `201`.
@@ -508,6 +550,7 @@ The same tools on stdio (`gmark mcp`) and on `/mcp` (§5).
 - **MCP**:
   - `propose_preview`: valid proposals are stored with `number` and `order`; a missing summary, a line break in the summary, empty `css` and `script` together, over 64 KiB, the token in any field, an unknown argument, or a missing mark are rejected.
   - `get_mark` lists voice notes with absolute `path`, and previews.
+  - `propose_preview`, `get_mark`, and `list_marks` show the `guid` of a script preview.
   - `delete_mark` removes the folder.
 - **Notify**:
   - Runs once per new mark, after its voice notes exist, with `GMARK_EVENT=new_mark`.
@@ -564,7 +607,11 @@ Chromium runs with `--use-fake-ui-for-media-stream` and `--use-fake-device-for-m
   - Deleting the mark removes CSS previews at once.
   - A script preview shows the reload message.
   - A failing script shows "preview M-7/2 failed" and the overlay keeps working.
-  - On a page sent with `Content-Security-Policy: style-src 'self'; script-src 'self' <gmark origin>`, a CSS preview shows, a script preview shows "preview M-7/2 failed", and deleting the mark removes the CSS preview.
+  - On a page sent with `Content-Security-Policy: style-src 'self'; script-src 'self' <gmark origin>`, which really blocks inline styles and `new Function`: a CSS preview shows; a script preview changes the text and adds HTML; deleting the mark removes the CSS preview, shows the reload message, and its guid then returns 404.
+  - On that page, CSS and script previews apply in proposal order, each once, live and after a reload, even when the first script is answered late.
+  - A script that gets a 404, does not parse, or throws shows "preview M-7/2 failed", and later previews still apply in order.
+  - A script preview stored without a `guid` gets one stored when listed, and runs.
+  - `/preview/<guid>.js` answers without a token or `Origin` header while `GET /marks` still needs the token, and returns 404 after the mark is deleted.
   - Without constructed style sheets, CSS previews are `<style>` elements at the end of the head, in order, and are removed with their mark.
 - **Polling**: polling stops while the page is hidden, and a mark deleted through MCP disappears without a reload.
 

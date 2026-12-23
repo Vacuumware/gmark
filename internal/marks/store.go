@@ -237,22 +237,24 @@ func (s *Store) Get(id string) (*Saved, error) {
 	if _, err := os.Stat(s.dir); errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
-	var saved *Saved
-	err := s.withReadLock(func() error {
+	list, err := s.readWithGUIDs(func() ([]*Saved, error) {
 		m, err := s.read(id + ".json")
 		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("%w: %s", ErrNotFound, id)
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		saved, err = s.withAttachments(m)
-		return err
+		saved, err := s.withAttachments(m)
+		if err != nil {
+			return nil, err
+		}
+		return []*Saved{saved}, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return saved, nil
+	return list[0], nil
 }
 
 // List returns the marks whose url equals url exactly, or all marks if url
@@ -263,15 +265,32 @@ func (s *Store) List(url string) ([]*Saved, error) {
 	if _, err := os.Stat(s.dir); errors.Is(err, fs.ErrNotExist) {
 		return []*Saved{}, nil
 	}
+	return s.readWithGUIDs(func() ([]*Saved, error) { return s.list(url) })
+}
+
+// readWithGUIDs runs read under the shared lock. If the result holds a
+// script preview without a guid, it runs read again under the exclusive
+// lock and stores the missing guids (assignGUIDs). If that cannot be done,
+// as in a read-only data directory, the first result is returned as it is.
+func (s *Store) readWithGUIDs(read func() ([]*Saved, error)) ([]*Saved, error) {
 	var list []*Saved
 	err := s.withReadLock(func() error {
 		var err error
-		list, err = s.list(url)
+		list, err = read()
 		return err
 	})
-	if err != nil {
-		return nil, err
+	if err != nil || !missingGUID(list) {
+		return list, err
 	}
+	s.withLock(func() error {
+		fresh, err := read()
+		if err != nil {
+			return err
+		}
+		s.assignGUIDs(fresh)
+		list = fresh
+		return nil
+	})
 	return list, nil
 }
 
@@ -481,6 +500,18 @@ func (s *Store) withReadLock(fn func() error) error { return s.lock(syscall.LOCK
 // the file releases the lock.
 func (s *Store) lock(how int, fn func() error) error {
 	f, err := os.OpenFile(s.lockPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil && how == syscall.LOCK_SH {
+		// A shared lock needs only read access, so marks can still be read
+		// from a read-only data directory.
+		ro, roErr := os.Open(s.lockPath)
+		if roErr == nil {
+			f, err = ro, nil
+		} else if errors.Is(roErr, fs.ErrNotExist) && notWritable(err) {
+			// No lock file and none can be created: no writer can hold the
+			// lock or write marks here, so the read runs without it.
+			return fn()
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("cannot open lock file: %v", err)
 	}
@@ -495,6 +526,12 @@ func (s *Store) lock(how int, fn func() error) error {
 		return fmt.Errorf("cannot lock %s: %v", s.lockPath, err)
 	}
 	return fn()
+}
+
+// notWritable reports whether err means a file could not be created because
+// its location is read-only or not writable by this process.
+func notWritable(err error) bool {
+	return errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)
 }
 
 func syncDir(dir string) error {

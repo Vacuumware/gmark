@@ -130,7 +130,9 @@ While the page is visible, the overlay checks for changes every 2 seconds, so ma
 
 An agent can show a proposed visual change on the page with the MCP tool `propose_preview`, without changing any code. A preview has a one-line summary and some `css`, a `script`, or both. The overlay applies new previews within a few seconds and reapplies all of them on every page load, in the order the agent proposed them, across all marks. Later previews win.
 
-CSS previews also work on pages whose Content-Security-Policy blocks inline styles. Script previews need `'unsafe-eval'` in the page's `script-src`; where it is missing, the overlay shows "preview M-7/2 failed".
+The overlay loads each script preview from the gmark server, at `/preview/<guid>.js`, with a `<script src>`, and waits for it before applying the next preview. Each script preview gets a random `guid` when it is proposed, stored in its preview file. Script previews stored before gmark had guids get one the first time their mark is listed; if the data directory is read-only, they are listed without one and show "preview M-7/2 failed" until it is writable again. The address needs no token, like `/gmark.js`, because a `<script src>` cannot send one; the guid is only given out with the mark's previews. Once the mark is deleted, the address returns 404.
+
+So previews also work on pages with a strict Content-Security-Policy: CSS previews where `style-src` blocks inline styles, and script previews where `script-src` blocks `eval` but allows the gmark origin, as it must for `gmark.js` to load. A script that throws or cannot be loaded shows "preview M-7/2 failed", and later previews still apply. A script still downloading when a single-page app moves to another URL does not run there; it runs when you come back to the mark's page.
 
 Previews stay until their mark is deleted. Deleting a mark removes its CSS previews at once; if it had a script preview, the overlay asks you to reload. When you are happy with a preview, tell the agent to apply it to the code.
 
@@ -175,6 +177,8 @@ The token lets a browser read, save, and delete marks. Through `/mcp` it also le
 - If it may have leaked, run `gmark token rotate` **and** check the stored previews. Rotating only stops the old token. Previews already stored keep running until their mark is deleted. Each preview is listed in its mark's menu and stored as `marks/M-<n>/preview-<k>.json`; delete any mark with a preview you do not trust.
 
 The token is never written to mark or preview files and never logged.
+
+A preview script can be fetched from `/preview/<guid>.js` without the token by anyone who can reach gmark and knows its guid. The guid is random and appears only where the mark's previews are listed, and a proposal can never contain the token.
 
 ## Notify hook
 

@@ -2083,6 +2083,36 @@ function propose(gm, id, summary, { css = "", script = "" } = {}) {
   return JSON.parse(gm.mcp("propose_preview", { id, summary, css, script }));
 }
 
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+// cspMark opens csp.html, checks that its Content-Security-Policy really
+// blocks inline styles and eval, and saves M-1 on #target.
+async function cspMark(page, gm) {
+  await open(page, gm, "csp.html");
+  const blocked = await page.evaluate(() => {
+    const s = document.createElement("style");
+    s.textContent = "#target { background: rgb(0, 0, 255); }";
+    document.head.appendChild(s);
+    const inline = getComputedStyle(document.getElementById("target")).backgroundColor === "rgb(0, 0, 255)";
+    s.remove();
+    let evaluated = true;
+    try {
+      new Function("return 1")();
+    } catch (e) {
+      evaluated = false;
+    }
+    return { inline, evaluated };
+  });
+  expect(blocked).toEqual({ inline: false, evaluated: false });
+
+  await arm(page);
+  const c = await center(page, "#target");
+  await page.mouse.click(c.x, c.y);
+  await confirm(page);
+  await waitForMarks(gm, 1);
+  await waitIdle(page);
+}
+
 // twoMarks saves M-1 on #target and M-2 as a box over #area.
 async function twoMarks(page, gm) {
   await savedMark(page, gm);
@@ -2210,25 +2240,8 @@ test.describe("agent previews", () => {
     await expect(badges(page)).toHaveText(["1", "2"]);
   });
 
-  test("a CSS preview shows on a page whose CSP blocks inline styles and eval, and leaves with its mark", async ({ page, gm }) => {
-    await open(page, gm, "csp.html");
-    // The policy really drops inline styles on this page.
-    const inline = await page.evaluate(() => {
-      const s = document.createElement("style");
-      s.textContent = "#target { background: rgb(0, 0, 255); }";
-      document.head.appendChild(s);
-      const blue = getComputedStyle(document.getElementById("target")).backgroundColor === "rgb(0, 0, 255)";
-      s.remove();
-      return blue;
-    });
-    expect(inline).toBe(false);
-
-    await arm(page);
-    const c = await center(page, "#target");
-    await page.mouse.click(c.x, c.y);
-    await confirm(page);
-    await waitForMarks(gm, 1);
-    await waitIdle(page);
+  test("CSS and script previews show on a page whose CSP blocks inline styles and eval, and leave with their mark", async ({ page, gm }) => {
+    await cspMark(page, gm);
     const before = await targetBackground(page);
     expect(before).not.toBe(GREEN);
 
@@ -2237,11 +2250,18 @@ test.describe("agent previews", () => {
     expect(await previewStyles(page)).toEqual(["M-1/1"]);
     expect(await previewStyleElements(page)).toEqual([]);
 
-    // Without 'unsafe-eval' a script preview cannot run, and says so.
-    propose(gm, "M-1", "rename", { script: 'document.getElementById("target").textContent = "Go Pro";' });
-    await expect(message(page)).toHaveText("preview M-1/2 failed");
-    await expect(page.locator("#target")).toHaveText("Choose Pro");
+    // The script comes from the gmark origin, which the policy allows.
+    const p = propose(gm, "M-1", "rename", {
+      script:
+        'document.getElementById("target").textContent = "Go Pro"; document.querySelector("main").insertAdjacentHTML("beforeend", "<p id=\\"added\\">Now <b>cheaper</b></p>");'
+    });
+    expect(p.guid).toMatch(GUID);
+    await expect(page.locator("#target")).toHaveText("Go Pro", { timeout: 3000 });
+    await expect(page.locator("#added")).toHaveText("Now cheaper");
     expect(await targetBackground(page)).toBe(GREEN);
+    await expect(message(page)).toBeHidden();
+    // The script element is gone once the script has run.
+    expect(await page.locator("script[src*='/preview/']").count()).toBe(0);
 
     await openMenu(page);
     await bin(page).click();
@@ -2250,6 +2270,122 @@ test.describe("agent previews", () => {
     await expect(badges(page)).toHaveCount(0);
     expect(await previewStyles(page)).toEqual([]);
     expect(await targetBackground(page)).toBe(before);
+    await expect(message(page)).toHaveText("reload to remove the preview of M-1");
+    expect((await fetch(`${gm.base}/preview/${p.guid}.js`)).status).toBe(404);
+  });
+
+  test("on a strict-CSP page, CSS and script previews apply in proposal order, each once, live and after a reload", async ({ page, gm }) => {
+    // Delay the first script, so a later one would run first if the overlay
+    // did not wait.
+    let first = true;
+    await page.route(
+      (url) => url.href.startsWith(`${gm.base}/preview/`),
+      async (r) => {
+        if (first) {
+          first = false;
+          await new Promise((resolve) => setTimeout(resolve, 800));
+        }
+        await r.continue().catch(() => {});
+      }
+    );
+    await cspMark(page, gm);
+    const log = (entry) => `window.gmRuns = (window.gmRuns || []).concat(${entry});`;
+    const background = 'getComputedStyle(document.getElementById("target")).backgroundColor';
+    const proposeAll = () => {
+      propose(gm, "M-1", "a", { script: log('"a"') });
+      propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+      propose(gm, "M-1", "b", { script: log(`"b " + ${background}`) });
+      propose(gm, "M-1", "red", { css: "#target { background: red; }" });
+      propose(gm, "M-1", "c", { script: log(`"c " + ${background}`) });
+    };
+    const want = ["a", `b ${GREEN}`, `c ${PREVIEW_RED}`];
+    const check = async () => {
+      await expect.poll(() => page.evaluate(() => window.gmRuns), { timeout: 5000 }).toEqual(want);
+      expect(await previewStyles(page)).toEqual(["M-1/2", "M-1/4"]);
+      await page.waitForTimeout(2500);
+      expect(await page.evaluate(() => window.gmRuns)).toEqual(want);
+      await expect(message(page)).toBeHidden();
+    };
+
+    proposeAll();
+    await check();
+    first = true;
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await check();
+  });
+
+  test("a script that cannot be loaded or throws shows a message, and later previews still apply in order", async ({ page, gm }) => {
+    const warnings = [];
+    page.on("console", (m) => m.type() === "warning" && warnings.push(m.text()));
+    let missing = "";
+    await page.route(
+      (url) => url.href.startsWith(`${gm.base}/preview/`),
+      (r) => (missing && r.request().url().includes(missing) ? r.fulfill({ status: 404, body: "" }) : r.continue())
+    );
+    await cspMark(page, gm);
+    const log = (entry) => `window.gmRuns = (window.gmRuns || []).concat(${JSON.stringify(entry)});`;
+    missing = propose(gm, "M-1", "gone", { script: log("gone") }).guid;
+    propose(gm, "M-1", "syntax", { script: "this is not javascript" });
+    propose(gm, "M-1", "throws", { script: log("throws") + "throw new Error('boom');" });
+    propose(gm, "M-1", "fine", { css: "#target { background: green; }", script: log("fine") });
+
+    await expect.poll(() => page.evaluate(() => window.gmRuns), { timeout: 5000 }).toEqual(["throws", "fine"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+    for (const k of [1, 2, 3]) {
+      expect(warnings.some((w) => w.startsWith(`gmark: preview M-1/${k} failed`))).toBe(true);
+    }
+    expect(warnings.some((w) => w.startsWith("gmark: preview M-1/4 failed"))).toBe(false);
+    expect(await page.locator("script[src*='/preview/']").count()).toBe(0);
+
+    // The overlay keeps working.
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmRuns)).toEqual(["throws", "fine"]);
+    await openMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveCount(4);
+  });
+
+  test("an older script preview without a guid gets one stored when listed, and runs on a strict-CSP page", async ({ page, gm }) => {
+    await cspMark(page, gm);
+    const file = path.join(gm.dataDir, "marks", "M-1", "preview-1.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const old = {
+      schema_version: 1,
+      number: 1,
+      order: 1,
+      created_at: "2026-12-23T10:00:00Z",
+      summary: "old",
+      css: "",
+      script: 'document.getElementById("target").textContent = "Go Pro";'
+    };
+    fs.writeFileSync(file, JSON.stringify(old));
+    await expect(page.locator("#target")).toHaveText("Go Pro", { timeout: 3000 });
+    const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+    expect(stored.guid).toMatch(GUID);
+    expect(stored).toMatchObject(old);
+  });
+
+  test("preview scripts are served without token or origin, and not after their mark is deleted", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    const url = gm.marks()[0].url;
+    const p = propose(gm, "M-1", "hi", { script: "window.gmHi = 1;" });
+    expect(p.guid).toMatch(GUID);
+
+    // Node's fetch sends neither an Origin nor a token header here.
+    const script = await fetch(`${gm.base}/preview/${p.guid}.js`);
+    expect(script.status).toBe(200);
+    expect(script.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
+    expect(script.headers.get("cache-control")).toBe("no-store");
+    expect(await script.text()).toContain("window.gmHi = 1;");
+
+    // The listing carries the guid; the token is still required there.
+    expect((await fetch(`${gm.base}/marks?url=${encodeURIComponent(url)}`, { headers: { Origin: gm.origin } })).status).toBe(401);
+    const list = await fetch(`${gm.base}/marks?url=${encodeURIComponent(url)}`, {
+      headers: { Origin: gm.origin, "X-Gmark-Token": gm.token }
+    });
+    expect((await list.json())[0].previews[0].guid).toBe(p.guid);
+
+    gm.mcp("delete_mark", { id: "M-1" });
+    expect((await fetch(`${gm.base}/preview/${p.guid}.js`)).status).toBe(404);
   });
 
   test("without constructed style sheets, previews fall back to <style> elements at the end of the head", async ({ page, gm }) => {
@@ -2325,6 +2461,47 @@ test.describe("polling", () => {
     await expect.poll(() => page.evaluate(() => window.gmRuns), { timeout: 3000 }).toBe(1);
     expect(await previewStyles(page)).toEqual(["M-1/1"]);
     await expect(badges(page)).toHaveText(["1"]);
+  });
+
+  test("a script still downloading when the page navigates does not run on the new page, and runs on return", async ({ page, gm }) => {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    let requested;
+    const asked = new Promise((resolve) => (requested = resolve));
+    let hold = true;
+    await page.route(
+      (url) => url.href.startsWith(`${gm.base}/preview/`),
+      async (r) => {
+        if (hold) {
+          hold = false;
+          requested();
+          await held;
+        }
+        await r.continue().catch(() => {});
+      }
+    );
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", {
+      css: "#target { background: green; }",
+      script: "window.gmRuns = (window.gmRuns || []).concat(location.pathname);"
+    });
+    await asked;
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    release();
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmRuns)).toBeUndefined();
+    expect(await previewStyles(page)).toEqual([]);
+    expect(await page.locator("script[src*='/preview/']").count()).toBe(0);
+    await expect(message(page)).toBeHidden();
+
+    // Back on the mark's page, the next load applies the preview once.
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect.poll(() => page.evaluate(() => window.gmRuns), { timeout: 3000 }).toEqual(["/index.html"]);
+    expect(await previewStyles(page)).toEqual(["M-1/1"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmRuns)).toEqual(["/index.html"]);
+    await expect(message(page)).toBeHidden();
   });
 
   test("previews hide on another page and come back in order on return, without a reload", async ({ page, gm }) => {

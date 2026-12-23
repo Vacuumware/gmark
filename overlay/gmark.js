@@ -191,7 +191,7 @@
   var rec = null;
   var tracker = 0;
   var poller = 0;
-  var loading = false; // a GET /marks is in flight
+  var loading = false; // a GET /marks is in flight, or its previews are being applied
   var reloadQueued = false; // send another GET /marks when it finishes
   // The previews applied in this page load, by "M-7/2": {id, url, style,
   // script, hidden, removed}. url is the page the mark belongs to. hidden
@@ -1029,7 +1029,9 @@
   // URL last changed is dropped, whatever its status, and the load sent
   // again, so one page's previews never run on another, a 401 for a page
   // left behind never turns the overlay off, and a reply held across a trip
-  // away and back never brings back a mark deleted in the meantime.
+  // away and back never brings back a mark deleted in the meantime. A load
+  // counts as running until its previews are applied, script previews
+  // included, so a second batch never starts while one waits for a script.
   function loadMarks() {
     if (loading) {
       reloadQueued = true;
@@ -1062,7 +1064,7 @@
           if (res.status !== 200 || !Array.isArray(res.data)) return;
           if (seq !== loadSeq || sent !== token || !ui) return;
           drawMarks(res.data);
-          updatePreviews(res.data, url);
+          return updatePreviews(res.data, url);
         },
         function () {
           // The marks stay as drawn; the next poll, load, or save tries again.
@@ -1175,8 +1177,12 @@
   // off by anything else, such as a later preview's script, stays off. The
   // server gives out orders and reads under one lock, so a reply never holds
   // a proposal without every earlier one, and an open page ends up as a
-  // reloaded page does. A preview script that navigates stops the batch: the rest wait
-  // until the page is back on url, and the marks are loaded again.
+  // reloaded page does. A script preview is loaded from the gmark server and
+  // the batch waits for it to run or fail before going on, so order is kept;
+  // the returned promise settles when the batch is done. A preview script
+  // that navigates stops the batch: the rest wait until the page is back on
+  // url, and the marks are loaded again. So does a change to the marks while
+  // a script loads, such as a delete, or the overlay turning off.
   function updatePreviews(list, url) {
     var listed = {};
     var todo = [];
@@ -1197,25 +1203,42 @@
       return a.preview.order - b.preview.order;
     });
     var nav = navSeq;
-    for (var i = 0; i < todo.length; i++) {
-      var t = todo[i];
-      var a = t.applied;
-      if (!a) applyPreview(t.id, url, t.preview);
-      else if (a.hidden && !a.removed) {
-        a.hidden = false;
-        appendStyle(a.style);
-      }
+    var seq = loadSeq;
+    var stillHere = function () {
       noteURL();
-      if (nav !== navSeq) {
-        reloadQueued = true;
-        return;
+      if (nav === navSeq && seq === loadSeq && ui) return true;
+      reloadQueued = true;
+      return false;
+    };
+    var i = 0;
+    var next = function () {
+      while (i < todo.length) {
+        var t = todo[i++];
+        var a = t.applied;
+        var wait = null;
+        if (!a) wait = applyPreview(t.id, url, t.preview);
+        else if (a.hidden && !a.removed) {
+          a.hidden = false;
+          appendStyle(a.style);
+        }
+        if (wait) {
+          return wait.then(function (done) {
+            if (!done) reloadQueued = true;
+            else if (stillHere()) return next();
+          });
+        }
+        if (!stillHere()) return;
       }
-    }
+    };
+    return Promise.resolve(next());
   }
 
   // applyPreview changes the page as the agent proposed: css as one style
   // sheet after the earlier ones, so later proposals win, and script run
-  // once.
+  // once. For a script it returns a promise that resolves to true once the
+  // script has run or failed, or to false if the page had left url before
+  // the script could run. Then the preview is taken back off, style
+  // included, so the next load for url applies it in its turn.
   function applyPreview(id, url, p) {
     var key = id + "/" + p.number;
     var a = { id: id, url: url, style: null, script: !!p.script, hidden: false, removed: false };
@@ -1224,15 +1247,57 @@
       a.style = previewStyle(key, p.css);
       appendStyle(a.style);
     }
-    if (p.script) {
-      try {
-        new Function(p.script)();
-      } catch (e) {
-        // Also a page Content-Security-Policy that blocks it.
-        console.warn("gmark: preview " + key + " failed", e);
-        showMessage("preview " + key + " failed", 6000);
+    if (!p.script) return null;
+    return runScript(key, p.guid, url).then(function (done) {
+      if (!done) {
+        if (a.style) removeStyle(a.style);
+        delete applied[key];
       }
-    }
+      return done;
+    });
+  }
+
+  // runScript runs a preview script from <gmark server>/preview/<guid>.js
+  // with a <script src>, which a page Content-Security-Policy that allows
+  // the gmark origin lets through even when it blocks eval. The element
+  // carries url as data-gmark-url, and the served file runs the preview's
+  // code only while the page is still on that URL; otherwise it marks the
+  // element data-gmark-skipped. The browser runs a loaded script before its
+  // load event, so without this a script still downloading when the page
+  // navigated would run on the new page. The served file marks the element
+  // data-gmark-ran once the preview's code has finished without an error;
+  // a script error from another origin reaches the page only as "Script
+  // error.", so a load without either mark is a failure. The element is
+  // removed once it has loaded or failed. The promise resolves to false if
+  // the script was skipped, and to true otherwise.
+  function runScript(key, guid, url) {
+    return new Promise(function (resolve) {
+      var failed = function (why) {
+        console.warn("gmark: preview " + key + " failed", why);
+        showMessage("preview " + key + " failed", 6000);
+        resolve(true);
+      };
+      if (!guid) {
+        failed("the server gave no address for its script");
+        return;
+      }
+      var el = document.createElement("script");
+      el.addEventListener("load", function () {
+        var ran = el.hasAttribute("data-gmark-ran");
+        var skipped = el.hasAttribute("data-gmark-skipped");
+        el.remove();
+        if (ran) resolve(true);
+        else if (skipped) resolve(false);
+        else failed("the script threw an error");
+      });
+      el.addEventListener("error", function () {
+        el.remove();
+        failed("the script could not be loaded");
+      });
+      el.setAttribute("data-gmark-url", url);
+      el.src = BASE + "/preview/" + encodeURIComponent(guid) + ".js";
+      (document.head || document.documentElement).appendChild(el);
+    });
   }
 
   // hideOtherPreviews takes off the styles of previews that belong to a page
