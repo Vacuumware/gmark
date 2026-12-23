@@ -1,0 +1,653 @@
+// Browser tests for overlay/gmark.js (spec §12.2), against the real gmark
+// server. Touch drags use CDP Input.dispatchTouchEvent, because Playwright's
+// touchscreen helper only taps.
+const { test, expect } = require("./fixtures");
+
+const MOBILE = { viewport: { width: 412, height: 915 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2.625 };
+
+// --- helpers ---
+
+const button = (page) => page.locator(".gmark-button");
+const badges = (page) => page.locator(".gmark-badge");
+const message = (page) => page.locator(".gmark-msg");
+
+function isMarksList(gm) {
+  return (res) => res.request().method() === "GET" && res.url().startsWith(`${gm.base}/marks?`);
+}
+
+// open loads a page, optionally with an enable link, and waits until the
+// overlay has loaded the saved marks.
+async function open(page, gm, file = "index.html", tok = gm.token) {
+  await Promise.all([page.waitForResponse(isMarksList(gm)), page.goto(gm.url(file, tok))]);
+  await expect(button(page)).toBeVisible();
+}
+
+function overlayState(page) {
+  return page.evaluate(() => {
+    const host = document.querySelector("gmark-overlay");
+    if (!host) return "none";
+    return host.shadowRoot.querySelector(".gmark-root").className.replace("gmark-root gmark-", "");
+  });
+}
+
+async function arm(page, touch = false) {
+  if (touch) await button(page).tap();
+  else await button(page).click();
+  await expect.poll(() => overlayState(page)).toBe("armed");
+}
+
+async function waitForMarks(gm, n) {
+  await expect.poll(() => gm.marks().length).toBe(n);
+  return gm.marks();
+}
+
+async function waitIdle(page) {
+  await expect.poll(() => overlayState(page)).toBe("idle");
+}
+
+async function center(page, selector) {
+  const box = await page.locator(selector).boundingBox();
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+
+async function touch(page) {
+  const cdp = await page.context().newCDPSession(page);
+  const send = (type, points) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points });
+  return {
+    start: (x, y) => send("touchStart", [{ x, y, id: 1 }]),
+    move: (x, y) => send("touchMove", [{ x, y, id: 1 }]),
+    end: () => send("touchEnd", []),
+    async drag(from, to, steps = 10) {
+      await this.start(from.x, from.y);
+      for (let i = 1; i <= steps; i++) {
+        await this.move(from.x + ((to.x - from.x) * i) / steps, from.y + ((to.y - from.y) * i) / steps);
+      }
+      await this.end();
+    }
+  };
+}
+
+async function mouseDrag(page, from, to) {
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(to.x, to.y, { steps: 10 });
+  await page.mouse.up();
+}
+
+const storedToken = (page) => page.evaluate(() => localStorage.getItem("gmark.token"));
+
+// --- enabling ---
+
+test("enable link stores the token, removes the fragment, and mounts under <html>", async ({ page, gm }) => {
+  await page.goto(gm.url("index.html?plan=pro", gm.token));
+  await expect(button(page)).toBeVisible();
+  expect(page.url()).toBe(`${gm.origin}/index.html?plan=pro`);
+  expect(await storedToken(page)).toBe(gm.token);
+  const layout = await page.evaluate(() => ({
+    last: document.documentElement.lastElementChild.localName,
+    shadow: !!document.querySelector("gmark-overlay").shadowRoot,
+    inBody: !!document.body.querySelector("gmark-overlay"),
+    position: getComputedStyle(document.querySelector("gmark-overlay")).position
+  }));
+  expect(layout).toEqual({ last: "gmark-overlay", shadow: true, inBody: false, position: "fixed" });
+  expect(await overlayState(page)).toBe("idle");
+});
+
+test("without a token nothing is drawn and no request is made", async ({ page, gm }) => {
+  const requests = [];
+  page.on("request", (r) => r.url().includes("/marks") && requests.push(r.url()));
+  await page.goto(gm.url());
+  await page.waitForLoadState("load");
+  await page.waitForTimeout(300);
+  expect(await page.locator("gmark-overlay").count()).toBe(0);
+  expect(requests).toEqual([]);
+});
+
+test("adding the fragment to an open tab enables the overlay (hashchange)", async ({ page, gm }) => {
+  await page.goto(gm.url());
+  expect(await page.locator("gmark-overlay").count()).toBe(0);
+  await page.evaluate((t) => (location.hash = "#gmark=" + t), gm.token);
+  await expect(button(page)).toBeVisible();
+  expect(page.url()).toBe(`${gm.origin}/index.html`);
+  expect(await storedToken(page)).toBe(gm.token);
+});
+
+test("reopening the same enable link in an enabled tab reloads the saved marks", async ({ page, gm }) => {
+  await open(page, gm);
+  await arm(page);
+  await page.mouse.click(...Object.values(await center(page, "#target")));
+  await waitForMarks(gm, 1);
+  await waitIdle(page);
+  await expect(badges(page)).toHaveText(["1"]);
+
+  gm.deleteMark("M-1");
+  await Promise.all([
+    page.waitForResponse(isMarksList(gm)),
+    page.evaluate((t) => (location.hash = "#gmark=" + t), gm.token)
+  ]);
+  await expect(badges(page)).toHaveCount(0);
+  expect(page.url()).toBe(`${gm.origin}/index.html`);
+  expect(await page.locator("gmark-overlay").count()).toBe(1);
+  expect(await overlayState(page)).toBe("idle");
+});
+
+test("the enable link works on a page with a cross-origin <base href>", async ({ page, gm }) => {
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.goto(gm.url("base.html?x=1", gm.token));
+  await expect(button(page)).toBeVisible();
+  expect(page.url()).toBe(`${gm.origin}/base.html?x=1`);
+  expect(await storedToken(page)).toBe(gm.token);
+  expect(errors).toEqual([]);
+});
+
+test("an async script mounts", async ({ page, gm }) => {
+  await open(page, gm, "async.html");
+});
+
+test("a script injected after load mounts", async ({ page, gm }) => {
+  await open(page, gm, "injected.html");
+});
+
+test("page styles do not restyle the overlay host", async ({ page, gm }) => {
+  await open(page, gm);
+  await page.addStyleTag({ content: "html > * { display: none !important; margin: 50px !important; }" });
+  await expect(button(page)).toBeVisible();
+});
+
+// --- mouse ---
+
+test.describe("mouse", () => {
+  test("click selects an element and does not reach the page", async ({ page, gm }) => {
+    await open(page, gm, "index.html?plan=pro");
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    const [m] = await waitForMarks(gm, 1);
+    expect(m).toMatchObject({
+      id: "M-1",
+      kind: "element",
+      url: `${gm.origin}/index.html?plan=pro`,
+      title: "gmark test page",
+      element: {
+        selector: "#target",
+        tag: "button",
+        text: "Choose Pro",
+        html: '<button id="target">Choose Pro</button>',
+        html_truncated: false,
+        rect: { x: 40, y: 40, width: 160, height: 44 }
+      },
+      viewport: { width: 1280, height: 720, scroll_x: 0, scroll_y: 0 }
+    });
+    expect(gm.markFile("M-1")).not.toContain(gm.token);
+    expect(await page.evaluate(() => window.targetClicks)).toBe(0);
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+    await waitIdle(page);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+
+  test("selector walks up with nth-of-type when there is no id", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, ".two")));
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.element.selector).toBe("body > main > section > button:nth-of-type(2)");
+    const found = await page.evaluate((s) => document.querySelector(s).textContent, m.element.selector);
+    expect(found).toBe("Second");
+  });
+
+  test("long non-ASCII text is cut to 200 code points", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#long")));
+    const [m] = await waitForMarks(gm, 1);
+    expect(Array.from(m.element.text).length).toBe(200);
+    expect(m.element.text.startsWith("\u00e9\u{1F600}")).toBe(true);
+  });
+
+  test("drag draws a box with the innermost elements inside", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.kind).toBe("box");
+    expect(m.box.rect).toEqual({ x: 45, y: 265, width: 205, height: 65 });
+    expect(m.box.elements.map((e) => [e.tag, e.text])).toEqual([
+      ["h2", "Pro"],
+      ["button", "Choose Pro"]
+    ]);
+    expect(m.box.elements[1].selector).toBe("#area > button");
+    expect(m.box.elements_truncated).toBe(false);
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+  });
+
+  test("a drag back to near the start is a click", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    const c = await center(page, "#target");
+    await page.mouse.move(c.x, c.y);
+    await page.mouse.down();
+    await page.mouse.move(c.x + 40, c.y, { steps: 5 });
+    await page.mouse.move(c.x + 3, c.y + 3, { steps: 5 });
+    await page.mouse.up();
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.kind).toBe("element");
+    expect(m.element.selector).toBe("#target");
+  });
+
+  test("the corner button hides while the pointer is down", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.move(600, 600);
+    await page.mouse.down();
+    await expect(button(page)).toBeHidden();
+    await page.mouse.move(700, 650, { steps: 5 });
+    await expect(page.locator(".gmark-drag")).toBeVisible();
+    await page.mouse.up();
+    await waitForMarks(gm, 1);
+    await waitIdle(page);
+    await expect(button(page)).toBeVisible();
+  });
+
+  test("clicking the corner button again cancels, and the page works again", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await expect(button(page)).toBeVisible();
+    await button(page).click();
+    await waitIdle(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+    expect(gm.marks()).toEqual([]);
+  });
+
+  test("Escape cancels and the page does not see it", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+    await page.keyboard.press("a");
+    expect(await page.evaluate(() => window.pageEvents)).toEqual(["keydown:a"]);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+    expect(gm.marks()).toEqual([]);
+  });
+
+  test("numbered marks do not block clicks", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    const c = await center(page, "#target");
+    await page.mouse.click(c.x, c.y);
+    await waitForMarks(gm, 1);
+    await waitIdle(page);
+    await expect(badges(page)).toHaveText(["1"]);
+    // The badge sits on the target's top-left corner.
+    const box = await page.locator("#target").boundingBox();
+    await page.mouse.click(box.x + 4, box.y + 4);
+    await page.mouse.click(c.x, c.y);
+    expect(await page.evaluate(() => window.targetClicks)).toBe(2);
+  });
+
+  test("element marks follow their element when the layout changes", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitForMarks(gm, 1);
+    const outline = page.locator(".gmark-mark");
+    await expect.poll(async () => (await outline.boundingBox()).y).toBe(40);
+    await page.evaluate(() => (document.getElementById("target").style.top = "300px"));
+    await expect.poll(async () => (await outline.boundingBox()).y).toBe(300);
+    await page.evaluate(() => window.scrollTo(0, 100));
+    await expect.poll(async () => (await outline.boundingBox()).y).toBe(200);
+  });
+
+  test("element marks use the selector's current match, else the stored rectangle", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    const [mark] = await waitForMarks(gm, 1);
+    expect(mark.element.selector).toBe("#target");
+    const outline = page.locator(".gmark-mark");
+    await expect.poll(async () => (await outline.boundingBox()).y).toBe(40);
+
+    // Selector removed: the outline stays on the stored rectangle, not on the moved element.
+    await page.evaluate(() => {
+      const el = document.getElementById("target");
+      el.removeAttribute("id");
+      el.style.top = "300px";
+    });
+    await page.waitForTimeout(600);
+    expect((await outline.boundingBox()).y).toBe(40);
+
+    // Selector reassigned: the outline moves to the element that now matches.
+    // The inline top overrides the page's #target rule, which would otherwise put it back at 40.
+    await page.evaluate(() => {
+      const el = document.querySelector(".plain.two");
+      el.style.top = "180px";
+      el.setAttribute("id", "target");
+    });
+    await expect.poll(async () => (await outline.boundingBox()).y).toBe(180);
+  });
+
+  test("iframes are refused with a message and nothing is saved", async ({ page, gm }) => {
+    await open(page, gm, "iframe.html");
+    await arm(page);
+    await page.mouse.click(100, 100);
+    await expect(message(page)).toHaveText("not supported here");
+    await expect(message(page)).toBeVisible();
+    expect(await overlayState(page)).toBe("armed");
+    await page.waitForTimeout(300);
+    expect(gm.marks()).toEqual([]);
+    await expect(message(page)).toBeHidden({ timeout: 3000 });
+  });
+});
+
+// --- touch ---
+
+test.describe("touch", () => {
+  test.use(MOBILE);
+
+  test("tap selects an element", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page, true);
+    const c = await center(page, "#target");
+    await page.touchscreen.tap(c.x, c.y);
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.kind).toBe("element");
+    expect(m.element.selector).toBe("#target");
+    expect(m.viewport).toMatchObject({ width: 412, height: 915, device_pixel_ratio: 2.625 });
+    expect(await page.evaluate(() => window.targetClicks)).toBe(0);
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+  });
+
+  test("drag draws a box", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page, true);
+    const t = await touch(page);
+    await t.drag({ x: 45, y: 265 }, { x: 250, y: 330 });
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.kind).toBe("box");
+    expect(m.box.rect).toEqual({ x: 45, y: 265, width: 205, height: 65 });
+    expect(m.box.elements.map((e) => e.tag)).toEqual(["h2", "button"]);
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+  });
+
+  test("a drag inside a nested scroll container draws a box and does not scroll", async ({ page, gm }) => {
+    await open(page, gm, "scroll.html");
+    await arm(page, true);
+    const t = await touch(page);
+    await t.drag({ x: 100, y: 280 }, { x: 200, y: 40 });
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.kind).toBe("box");
+    expect(m.box.rect).toEqual({ x: 100, y: 40, width: 100, height: 240 });
+    const scroll = await page.evaluate(() => [document.getElementById("scroller").scrollTop, window.scrollY]);
+    expect(scroll).toEqual([0, 0]);
+  });
+
+  test("the corner button hides while the finger is down", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page, true);
+    const t = await touch(page);
+    await t.start(200, 600);
+    await expect(button(page)).toBeHidden();
+    await t.end();
+    await waitForMarks(gm, 1);
+    await waitIdle(page);
+    await expect(button(page)).toBeVisible();
+  });
+
+  test("tapping the corner button again cancels", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page, true);
+    await button(page).tap();
+    await waitIdle(page);
+    const c = await center(page, "#target");
+    await page.touchscreen.tap(c.x, c.y);
+    expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+    expect(gm.marks()).toEqual([]);
+  });
+
+  test("a second finger is ignored", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page, true);
+    const cdp = await page.context().newCDPSession(page);
+    const send = (type, touchPoints) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
+    const c = await center(page, "#target");
+    await send("touchStart", [{ x: c.x, y: c.y, id: 1 }]);
+    await send("touchStart", [{ x: c.x, y: c.y, id: 1 }, { x: 300, y: 700, id: 2 }]);
+    await send("touchMove", [{ x: c.x, y: c.y, id: 1 }, { x: 100, y: 800, id: 2 }]);
+    await send("touchEnd", [{ x: c.x, y: c.y, id: 1 }]);
+    await send("touchEnd", []);
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.kind).toBe("element");
+    expect(m.element.selector).toBe("#target");
+  });
+
+  test("numbered marks do not block taps", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page, true);
+    const c = await center(page, "#target");
+    await page.touchscreen.tap(c.x, c.y);
+    await waitForMarks(gm, 1);
+    await waitIdle(page);
+    await expect(badges(page)).toHaveText(["1"]);
+    await page.touchscreen.tap(c.x, c.y);
+    expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+  });
+});
+
+// --- server requests ---
+
+test("requests carry X-Gmark-Token and never put the token in a URL", async ({ page, gm }) => {
+  const requests = [];
+  page.on("request", (r) => requests.push(r));
+  await open(page, gm);
+  await arm(page);
+  await page.mouse.click(...Object.values(await center(page, "#target")));
+  await waitForMarks(gm, 1);
+  await waitIdle(page);
+
+  // The load, the save, and the reload after saving.
+  const toMarks = () => requests.filter((r) => r.url().startsWith(`${gm.base}/marks`) && r.method() !== "OPTIONS");
+  await expect.poll(() => toMarks().map((r) => r.method()).sort()).toEqual(["GET", "GET", "POST"]);
+  for (const r of toMarks()) {
+    expect(await r.headerValue("x-gmark-token")).toBe(gm.token);
+  }
+  for (const r of requests) {
+    if (!r.isNavigationRequest()) expect(r.url()).not.toContain(gm.token);
+  }
+  expect(page.url()).not.toContain(gm.token);
+});
+
+test("a 401 turns the overlay off and clears the stored token", async ({ page, gm }) => {
+  await open(page, gm);
+  gm.rotate();
+  await arm(page);
+  await page.mouse.click(...Object.values(await center(page, "#target")));
+  await expect(page.locator("gmark-overlay")).toHaveCount(0);
+  expect(await storedToken(page)).toBeNull();
+  expect(gm.marks()).toEqual([]);
+  // Off means the page works normally.
+  await page.mouse.click(...Object.values(await center(page, "#target")));
+  expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+});
+
+test("an old stored token is rejected on load and the overlay turns off", async ({ page, gm }) => {
+  await open(page, gm);
+  gm.rotate();
+  await page.reload();
+  await expect(page.locator("gmark-overlay")).toHaveCount(0);
+  expect(await storedToken(page)).toBeNull();
+});
+
+test("a late 401 in one tab does not clear a newer token from another tab", async ({ context, gm }) => {
+  const a = await context.newPage();
+  await open(a, gm);
+  const newToken = gm.rotate();
+  const b = await context.newPage();
+  await open(b, gm, "index.html", newToken);
+  expect(await storedToken(a)).toBe(newToken);
+
+  await arm(a);
+  await a.mouse.click(...Object.values(await center(a, "#target")));
+  // Tab A switches to the newer stored token instead of turning off.
+  await waitIdle(a);
+  expect(await storedToken(a)).toBe(newToken);
+  await expect(button(a)).toBeVisible();
+  expect(gm.marks()).toEqual([]);
+
+  await arm(a);
+  await a.mouse.click(...Object.values(await center(a, "#target")));
+  await waitForMarks(gm, 1);
+  await waitIdle(a);
+  await expect(badges(a)).toHaveText(["1"]);
+});
+
+test("a stale 401 for a replaced token in the same tab is ignored", async ({ page, gm }) => {
+  // Hold the first marks request, sent with the old token, until after the
+  // tab has switched to a new token.
+  let release, arrived;
+  const held = new Promise((r) => (arrived = r));
+  let first = true;
+  await page.route(
+    (url) => url.href.startsWith(`${gm.base}/marks?`),
+    async (route) => {
+      if (!first) return route.continue();
+      first = false;
+      await new Promise((r) => {
+        release = r;
+        arrived();
+      });
+      await route.continue();
+    }
+  );
+  await page.goto(gm.url("index.html", gm.token));
+  await held;
+
+  const newToken = gm.rotate();
+  await Promise.all([
+    page.waitForResponse((r) => isMarksList(gm)(r) && r.status() === 200),
+    page.evaluate((t) => (location.hash = "#gmark=" + t), newToken)
+  ]);
+  const late = page.waitForResponse((r) => isMarksList(gm)(r) && r.status() === 401);
+  release();
+  await late;
+  await page.waitForTimeout(200);
+  expect(await storedToken(page)).toBe(newToken);
+  await expect(button(page)).toBeVisible();
+});
+
+test("a failed save shows a message and returns to idle", async ({ page, gm }) => {
+  let status = 400;
+  await page.route(`${gm.base}/marks`, (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    return route.fulfill({
+      status,
+      contentType: "application/json",
+      headers: { "Access-Control-Allow-Origin": gm.origin },
+      body: '{"error":"nope"}'
+    });
+  });
+  await open(page, gm);
+  const c = await center(page, "#target");
+
+  await arm(page);
+  await page.mouse.click(c.x, c.y);
+  await waitIdle(page);
+  await expect(message(page)).toHaveText("mark not saved");
+
+  status = 500;
+  await arm(page);
+  await page.mouse.click(c.x, c.y);
+  await waitIdle(page);
+  await expect(message(page)).toHaveText("save not confirmed; reload to check");
+  await expect(page.locator("gmark-overlay")).toHaveCount(1);
+});
+
+test("a deleted mark disappears after reload", async ({ page, gm }) => {
+  await open(page, gm);
+  await arm(page);
+  await page.mouse.click(...Object.values(await center(page, "#target")));
+  await waitForMarks(gm, 1);
+  await waitIdle(page);
+  await arm(page);
+  await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+  await waitForMarks(gm, 2);
+  await waitIdle(page);
+  await expect(badges(page)).toHaveText(["1", "2"]);
+
+  await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+  await expect(badges(page)).toHaveText(["1", "2"]);
+
+  gm.deleteMark("M-1");
+  await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+  await expect(badges(page)).toHaveText(["2"]);
+});
+
+test("marks saved on a page with a fragment are shown on the page without it", async ({ page, gm }) => {
+  await open(page, gm);
+  await page.evaluate(() => (location.hash = "#faq"));
+  await arm(page);
+  await page.mouse.click(...Object.values(await center(page, "#target")));
+  const [m] = await waitForMarks(gm, 1);
+  expect(m.url).toBe(`${gm.origin}/index.html`);
+});
+
+// --- "require_token": false ---
+
+test.describe("without a required token", () => {
+  test.use({ gmConfig: { require_token: false } });
+
+  test("the overlay turns on without the enable link and sends no token", async ({ page, gm }) => {
+    const requests = [];
+    page.on("request", (r) => r.url().startsWith(`${gm.base}/marks`) && r.method() !== "OPTIONS" && requests.push(r));
+    await open(page, gm, "index.html", "");
+    expect(await storedToken(page)).toBeNull();
+    expect(await overlayState(page)).toBe("idle");
+
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.element.selector).toBe("#target");
+    await waitIdle(page);
+    await expect(badges(page)).toHaveText(["1"]);
+
+    await expect.poll(() => requests.map((r) => r.method()).sort()).toEqual(["GET", "GET", "POST"]);
+    for (const r of requests) {
+      expect(await r.headerValue("x-gmark-token")).toBeNull();
+    }
+    expect(await page.evaluate(() => window.targetClicks)).toBe(0);
+  });
+
+  test("an old stored token is ignored and kept", async ({ page, gm }) => {
+    const old = gm.rotate();
+    gm.rotate();
+    await page.addInitScript((t) => localStorage.setItem("gmark.token", t), old);
+    await open(page, gm, "index.html", "");
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitForMarks(gm, 1);
+    await waitIdle(page);
+    await expect(page.locator("gmark-overlay")).toHaveCount(1);
+    expect(await storedToken(page)).toBe(old);
+  });
+
+  test("an enable link is still taken out of the address bar", async ({ page, gm }) => {
+    await open(page, gm, "index.html?plan=pro", gm.token);
+    expect(page.url()).toBe(`${gm.origin}/index.html?plan=pro`);
+    expect(await overlayState(page)).toBe("idle");
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("tap selects an element", async ({ page, gm }) => {
+      await open(page, gm, "index.html", "");
+      await arm(page, true);
+      const c = await center(page, "#target");
+      await page.touchscreen.tap(c.x, c.y);
+      const [m] = await waitForMarks(gm, 1);
+      expect(m.element.selector).toBe("#target");
+      expect(await page.evaluate(() => window.targetClicks)).toBe(0);
+    });
+  });
+});

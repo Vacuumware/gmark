@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gmark test page</title>
+<style>
+  body { margin: 0; font: 16px/1.2 sans-serif; }
+  button { margin: 0; }
+  #target { position: absolute; left: 40px; top: 40px; width: 160px; height: 44px; }
+  .plain { position: absolute; left: 40px; width: 160px; height: 40px; }
+  .one { top: 120px; }
+  .two { top: 180px; }
+  #area { position: absolute; left: 40px; top: 260px; width: 300px; height: 200px; background: #eee; }
+  #area h2 { position: absolute; left: 10px; top: 10px; width: 100px; height: 30px; margin: 0; font-size: 20px; }
+  #area .choose { position: absolute; left: 10px; top: 60px; width: 160px; height: 44px; }
+  #long { position: absolute; left: 40px; top: 500px; width: 300px; height: 40px; margin: 0; overflow: hidden; }
+  /* Makes the page scrollable without lying under any test gesture. */
+  .spacer { position: absolute; left: 0; top: 0; width: 1px; height: 3000px; }
+</style>
+<script src="{{GMARK}}/gmark.js"></script>
+</head>
+<body>
+<main>
+  <button id="target">Choose Pro</button>
+  <section>
+    <button class="plain one">First</button>
+    <button class="plain two">Second</button>
+  </section>
+  <div id="area">
+    <h2>Pro</h2>
+    <button class="choose">Choose Pro</button>
+  </div>
+  <p id="long"></p>
+  <div class="spacer"></div>
+</main>
+<script>
+  // Records what page listeners see, in the bubble phase.
+  window.pageEvents = [];
+  for (const type of ["pointerdown", "pointerup", "gotpointercapture", "lostpointercapture", "mousedown", "mouseup", "click", "touchstart", "touchend", "keydown"]) {
+    document.addEventListener(type, (e) => pageEvents.push(type + (e.key ? ":" + e.key : "")));
+  }
+  window.targetClicks = 0;
+  document.getElementById("target").addEventListener("click", () => window.targetClicks++);
+  document.getElementById("long").textContent = "\u00e9\u{1F600}".repeat(150);
+</script>
+</body>
+</html>
