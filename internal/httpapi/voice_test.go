@@ -352,15 +352,15 @@ func slowServer(t *testing.T, s *testServer) string {
 // slowPost sends the headers and half the body at once, then the rest after
 // a pause longer than the server's timeouts. It returns the response status,
 // or 0 if the server closed the connection without one.
-func slowPost(t *testing.T, s *testServer, addr, body, contentType string) int {
+func slowPost(t *testing.T, s *testServer, addr, path, body, contentType string) int {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	fmt.Fprintf(conn, "POST /marks HTTP/1.1\r\nHost: %s\r\nOrigin: %s\r\n%s: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-		addr, origin, TokenHeader, s.token, contentType, len(body))
+	fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: %s\r\nOrigin: %s\r\n%s: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+		path, addr, origin, TokenHeader, s.token, contentType, len(body))
 	half := len(body) / 2
 	io.WriteString(conn, body[:half])
 	time.Sleep(800 * time.Millisecond)
@@ -377,11 +377,11 @@ func TestSlowMultipartUploadOutlastsServerTimeouts(t *testing.T) {
 	s := newTestServer(t)
 	addr := slowServer(t, s)
 	body, ct := multipartBody(t, part{"mark", "", elementBody}, voicePart("audio/webm", strings.Repeat("a", 4096)))
-	if status := slowPost(t, s, addr, body, ct); status != http.StatusCreated {
+	if status := slowPost(t, s, addr, "/marks", body, ct); status != http.StatusCreated {
 		t.Fatalf("slow multipart upload: status %d, want 201", status)
 	}
 	// A JSON body keeps the server's own timeouts.
-	if status := slowPost(t, s, addr, elementBody, "application/json"); status == http.StatusCreated {
+	if status := slowPost(t, s, addr, "/marks", elementBody, "application/json"); status == http.StatusCreated {
 		t.Error("a slow JSON post outlasted the server's read timeout")
 	}
 	if n := len(s.markFiles()); n != 3 {

@@ -1,6 +1,7 @@
 package marks
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -84,7 +85,7 @@ type Preview struct {
 }
 
 // Upload is a voice note written to a temporary file in the marks directory
-// and synced, ready to be handed to Create.
+// and synced, ready to be handed to Create or AddVoice.
 type Upload struct {
 	Path string
 	Ext  string
@@ -167,6 +168,114 @@ func voiceNumber(name string) (int, string, bool) {
 	return k, mt, ok
 }
 
+// AddVoice adds a voice note written by WriteUpload to a saved mark, as the
+// next voice-<k> in its folder, and returns the mark with all its voice
+// notes. A missing mark returns ErrNotFound and changes nothing. A failure
+// before the note is renamed into place changes nothing. After that, the
+// mark's folder and then the marks directory are fsynced on every call, also
+// when the folder already existed, because an earlier call may have created
+// it without confirming its entry; if either fsync fails, the note stays and
+// the error wraps ErrUnconfirmed. The upload file is gone when AddVoice
+// returns, whatever the result.
+func (s *Store) AddVoice(id string, voice Upload) (*Saved, error) {
+	defer os.Remove(voice.Path) // already gone once moved into the folder
+	if _, err := ParseID(id); err != nil {
+		return nil, err
+	}
+	var saved *Saved
+	err := s.withLock(func() error {
+		m, err := s.read(id + ".json")
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %s", ErrNotFound, id)
+		}
+		if err != nil {
+			return err
+		}
+		folder := s.FolderPath(id)
+		created := false
+		if err := os.Mkdir(folder, 0o700); err == nil {
+			created = true
+		} else if !errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("cannot create folder %s: %v", folder, err)
+		}
+		k, err := nextVoiceNumber(folder)
+		if err == nil {
+			err = failpoint("voice-rename")
+		}
+		if err == nil {
+			err = os.Rename(voice.Path, filepath.Join(folder, voiceName(k, voice.Ext)))
+		}
+		if err != nil {
+			if created {
+				os.Remove(folder) // never recursive: only an empty folder goes
+			}
+			return fmt.Errorf("cannot add voice note to %s: %v", id, err)
+		}
+		item := id + "/" + voiceName(k, voice.Ext)
+		err = failpoint("folder-sync")
+		if err == nil {
+			err = syncDir(folder)
+		}
+		if err == nil {
+			err = failpoint("marks-sync")
+		}
+		if err == nil {
+			err = syncDir(s.dir)
+		}
+		if err != nil {
+			return fmt.Errorf("voice note %s was saved but %w: %v", item, ErrUnconfirmed, err)
+		}
+		saved, err = s.withAttachments(m)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return saved, nil
+}
+
+// nextVoiceNumber returns 1 plus the highest voice note number in folder.
+func nextVoiceNumber(folder string) (int, error) {
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return 0, err
+	}
+	top := 0
+	for _, e := range entries {
+		if k, _, ok := voiceNumber(e.Name()); ok {
+			top = max(top, k)
+		}
+	}
+	return top + 1, nil
+}
+
+// VoiceFile returns the path and media type of voice note k of a saved mark,
+// or ErrNotFound if the mark or the note does not exist.
+func (s *Store) VoiceFile(id string, k int) (string, string, error) {
+	if _, err := ParseID(id); err != nil {
+		return "", "", err
+	}
+	if _, err := os.Lstat(s.Path(id)); errors.Is(err, fs.ErrNotExist) {
+		return "", "", fmt.Errorf("%w: %s", ErrNotFound, id)
+	} else if err != nil {
+		return "", "", fmt.Errorf("cannot check mark file %s: %v", s.Path(id), err)
+	}
+	folder := s.FolderPath(id)
+	entries, err := os.ReadDir(folder)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", "", fmt.Errorf("%w: voice note %s/%d", ErrNotFound, id, k)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("cannot read mark folder %s: %v", folder, err)
+	}
+	for _, e := range entries {
+		if n, mt, ok := voiceNumber(e.Name()); ok && n == k && e.Type().IsRegular() {
+			return filepath.Join(folder, e.Name()), mt, nil
+		}
+	}
+	return "", "", fmt.Errorf("%w: voice note %s/%d", ErrNotFound, id, k)
+}
+
 // withAttachments returns m with the voice notes and previews in its folder.
 // A mark without a folder has empty lists.
 func (s *Store) withAttachments(m *Mark) (*Saved, error) {
@@ -180,8 +289,23 @@ func (s *Store) withAttachments(m *Mark) (*Saved, error) {
 		return nil, fmt.Errorf("cannot read mark folder %s: %v", folder, err)
 	}
 	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		if k, ok := previewNumber(e.Name()); ok {
+			p, err := readPreview(filepath.Join(folder, e.Name()))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // removed with its mark after the folder was read
+			}
+			if err != nil {
+				return nil, err
+			}
+			p.Number = k
+			saved.Previews = append(saved.Previews, p)
+			continue
+		}
 		k, mt, ok := voiceNumber(e.Name())
-		if !ok || !e.Type().IsRegular() {
+		if !ok {
 			continue
 		}
 		info, err := e.Info()
@@ -194,5 +318,35 @@ func (s *Store) withAttachments(m *Mark) (*Saved, error) {
 		saved.VoiceNotes = append(saved.VoiceNotes, VoiceNote{Number: k, File: e.Name(), Type: mt, Bytes: info.Size()})
 	}
 	sort.Slice(saved.VoiceNotes, func(i, j int) bool { return saved.VoiceNotes[i].Number < saved.VoiceNotes[j].Number })
+	sort.Slice(saved.Previews, func(i, j int) bool { return saved.Previews[i].Number < saved.Previews[j].Number })
 	return saved, nil
+}
+
+// previewNumber returns k for a file named preview-<k>.json.
+func previewNumber(name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, "preview-")
+	if !ok {
+		return 0, false
+	}
+	if rest, ok = strings.CutSuffix(rest, ".json"); !ok {
+		return 0, false
+	}
+	return parseNumber(rest)
+}
+
+// readPreview loads one preview file. A missing file returns an error
+// wrapping fs.ErrNotExist; any other failure names the file.
+func readPreview(path string) (Preview, error) {
+	var p Preview
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return p, err
+	}
+	if err != nil {
+		return p, fmt.Errorf("cannot read preview file %s: %v", path, err)
+	}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return p, fmt.Errorf("cannot parse preview file %s: %v", path, err)
+	}
+	return p, nil
 }

@@ -537,3 +537,228 @@ func TestCreateWithoutVoiceNotesMakesNoFolder(t *testing.T) {
 		t.Error("a mark without voice notes got a folder")
 	}
 }
+
+func TestAddVoiceNumbersNotesPerMark(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Create(decoded(t, elementBody), mustUpload(t, s, "a", ".webm")); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, s, elementBody)
+
+	saved, err := s.AddVoice("M-1", mustUpload(t, s, "second", ".ogg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []VoiceNote{
+		{Number: 1, File: "voice-1.webm", Type: "audio/webm", Bytes: 1},
+		{Number: 2, File: "voice-2.ogg", Type: "audio/ogg", Bytes: 6},
+	}
+	if saved.ID != "M-1" || !reflect.DeepEqual(saved.VoiceNotes, want) || saved.Previews == nil {
+		t.Errorf("AddVoice = %+v", saved)
+	}
+	// M-2 has no folder yet; its first note is voice-1.
+	saved, err = s.AddVoice("M-2", mustUpload(t, s, "x", ".m4a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []VoiceNote{{Number: 1, File: "voice-1.m4a", Type: "audio/mp4", Bytes: 1}}; !reflect.DeepEqual(saved.VoiceNotes, want) {
+		t.Errorf("M-2 voice notes = %+v", saved.VoiceNotes)
+	}
+	if got := readString(t, filepath.Join(s.FolderPath("M-1"), "voice-2.ogg")); got != "second" {
+		t.Errorf("voice-2.ogg = %q", got)
+	}
+	if left := uploadFiles(t, s); len(left) != 0 {
+		t.Errorf("upload files left: %v", left)
+	}
+	got, err := s.Get("M-1")
+	if err != nil || len(got.VoiceNotes) != 2 {
+		t.Errorf("Get = %+v, %v", got, err)
+	}
+}
+
+func TestAddVoiceOnMissingMarkChangesNothing(t *testing.T) {
+	s := newStore(t)
+	mustCreate(t, s, elementBody)
+	makeOrphan(t, s, "M-5")
+	before, err := os.ReadDir(s.FolderPath("M-5"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"M-2", "M-5"} {
+		if _, err := s.AddVoice(id, mustUpload(t, s, "a", ".webm")); !errors.Is(err, ErrNotFound) {
+			t.Errorf("AddVoice(%s) = %v, want ErrNotFound", id, err)
+		}
+	}
+	if exists(s.FolderPath("M-2")) {
+		t.Error("a folder was made for a missing mark")
+	}
+	after, err := os.ReadDir(s.FolderPath("M-5"))
+	if err != nil || len(after) != len(before) {
+		t.Errorf("orphan folder changed: %v -> %v, %v", before, after, err)
+	}
+	if _, err := s.AddVoice("M-01", mustUpload(t, s, "a", ".webm")); !errors.Is(err, ErrInvalidID) {
+		t.Errorf("AddVoice(M-01) = %v, want ErrInvalidID", err)
+	}
+	if left := uploadFiles(t, s); len(left) != 0 {
+		t.Errorf("upload files left: %v", left)
+	}
+}
+
+func TestAddVoiceAlwaysSyncsFolderThenMarks(t *testing.T) {
+	s := newStore(t)
+	mustCreate(t, s, elementBody)
+	for i := 0; i < 2; i++ { // the first call creates the folder, the second finds it
+		u := mustUpload(t, s, "a", ".webm")
+		steps := setFailpoint(t)
+		if _, err := s.AddVoice("M-1", u); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"voice-rename", "folder-sync", "marks-sync"}; !reflect.DeepEqual(*steps, want) {
+			t.Errorf("call %d: steps = %v, want %v", i+1, *steps, want)
+		}
+		Failpoint = nil
+	}
+}
+
+func TestAddVoiceRenameFailureChangesNothing(t *testing.T) {
+	s := newStore(t)
+	mustCreate(t, s, elementBody)
+	u := mustUpload(t, s, "a", ".webm")
+	setFailpoint(t, "voice-rename")
+	if _, err := s.AddVoice("M-1", u); err == nil || errors.Is(err, ErrUnconfirmed) {
+		t.Fatalf("AddVoice error = %v", err)
+	}
+	if exists(s.FolderPath("M-1")) {
+		t.Error("the folder AddVoice made was left")
+	}
+	if left := uploadFiles(t, s); len(left) != 0 {
+		t.Errorf("upload files left: %v", left)
+	}
+}
+
+func TestAddVoiceUnconfirmedKeepsTheNote(t *testing.T) {
+	for _, step := range []string{"folder-sync", "marks-sync"} {
+		t.Run(step, func(t *testing.T) {
+			s := newStore(t)
+			mustCreate(t, s, elementBody)
+			u := mustUpload(t, s, "a", ".webm")
+			setFailpoint(t, step)
+			_, err := s.AddVoice("M-1", u)
+			if !errors.Is(err, ErrUnconfirmed) || !strings.Contains(err.Error(), "voice note M-1/voice-1.webm was saved but not confirmed on disk") {
+				t.Fatalf("AddVoice error = %v", err)
+			}
+			// A second call still fails while the fsync fails.
+			if _, err := s.AddVoice("M-1", mustUpload(t, s, "b", ".webm")); !errors.Is(err, ErrUnconfirmed) {
+				t.Errorf("second AddVoice with the hook set = %v, want ErrUnconfirmed", err)
+			}
+			Failpoint = nil
+			m, err := s.Get("M-1")
+			if err != nil || len(m.VoiceNotes) != 2 {
+				t.Fatalf("Get = %+v, %v", m, err)
+			}
+			steps := setFailpoint(t)
+			if _, err := s.AddVoice("M-1", mustUpload(t, s, "c", ".webm")); err != nil {
+				t.Fatalf("AddVoice after the hook was cleared: %v", err)
+			}
+			if !slices.Contains(*steps, "marks-sync") {
+				t.Errorf("steps = %v, want a sync of marks/", *steps)
+			}
+		})
+	}
+}
+
+func TestVoiceFile(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Create(decoded(t, elementBody), mustUpload(t, s, "a", ".webm"), mustUpload(t, s, "b", ".m4a")); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, s, elementBody)
+	makeOrphan(t, s, "M-9")
+
+	path, mt, err := s.VoiceFile("M-1", 2)
+	if err != nil || path != filepath.Join(s.FolderPath("M-1"), "voice-2.m4a") || mt != "audio/mp4" {
+		t.Errorf("VoiceFile(M-1, 2) = %q, %q, %v", path, mt, err)
+	}
+	for _, tc := range []struct {
+		id string
+		k  int
+	}{{"M-1", 3}, {"M-1", 0}, {"M-2", 1}, {"M-3", 1}, {"M-9", 1}} {
+		if _, _, err := s.VoiceFile(tc.id, tc.k); !errors.Is(err, ErrNotFound) {
+			t.Errorf("VoiceFile(%s, %d) = %v, want ErrNotFound", tc.id, tc.k, err)
+		}
+	}
+}
+
+func TestDeleteRemovesVoiceNotesAndPreviews(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Create(decoded(t, elementBody), mustUpload(t, s, "a", ".webm")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddVoice("M-1", mustUpload(t, s, "b", ".webm")); err != nil {
+		t.Fatal(err)
+	}
+	preview := filepath.Join(s.FolderPath("M-1"), "preview-1.json")
+	if err := os.WriteFile(preview, []byte(`{"schema_version":1,"number":1,"order":1,"summary":"x","css":"a{}","script":""}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete("M-1"); err != nil {
+		t.Fatal(err)
+	}
+	if exists(s.Path("M-1")) || exists(s.FolderPath("M-1")) {
+		t.Error("M-1.json or M-1/ is still there")
+	}
+}
+
+func TestReadsReturnPreviewsByNumber(t *testing.T) {
+	s := newStore(t)
+	mustCreate(t, s, elementBody)
+	folder := s.FolderPath("M-1")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"preview-2.json":  `{"schema_version":1,"number":2,"order":7,"created_at":"2026-12-23T10:01:00Z","summary":"Make it red","css":"","script":"document.title='x'"}`,
+		"preview-1.json":  `{"schema_version":1,"number":1,"order":3,"created_at":"2026-12-23T10:00:00Z","summary":"Make it green","css":"a{color:green}","script":""}`,
+		"preview-01.json": `not json`,
+		".preview.tmp":    `not json`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(folder, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []Preview{
+		{SchemaVersion: 1, Number: 1, Order: 3, CreatedAt: "2026-12-23T10:00:00Z", Summary: "Make it green", CSS: "a{color:green}"},
+		{SchemaVersion: 1, Number: 2, Order: 7, CreatedAt: "2026-12-23T10:01:00Z", Summary: "Make it red", Script: "document.title='x'"},
+	}
+	m, err := s.Get("M-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(m.Previews, want) {
+		t.Errorf("Get previews = %+v, want %+v", m.Previews, want)
+	}
+	list, err := s.List("")
+	if err != nil || len(list) != 1 || !reflect.DeepEqual(list[0].Previews, want) {
+		t.Errorf("List = %+v, %v", list, err)
+	}
+}
+
+func TestBadPreviewFileFailsTheReadAndNamesIt(t *testing.T) {
+	s := newStore(t)
+	mustCreate(t, s, elementBody)
+	folder := s.FolderPath("M-1")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(folder, "preview-1.json")
+	if err := os.WriteFile(bad, []byte(`{"summary":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get("M-1"); err == nil || !strings.Contains(err.Error(), bad) {
+		t.Errorf("Get error = %v, want one naming %s", err, bad)
+	}
+	if _, err := s.List(""); err == nil || !strings.Contains(err.Error(), bad) {
+		t.Errorf("List error = %v, want one naming %s", err, bad)
+	}
+}

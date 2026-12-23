@@ -92,6 +92,18 @@ func TestListMarksHasVoiceNotesAndPreviewsOnEveryMark(t *testing.T) {
 
 func TestDeleteMarkRemovesItsFolder(t *testing.T) {
 	s, dir := newServerWithVoice(t)
+	store := marks.New(dir)
+	u, err := store.WriteUpload(strings.NewReader("third"), ".ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddVoice("M-2", u); err != nil {
+		t.Fatal(err)
+	}
+	preview := filepath.Join(dir, "marks", "M-2", "preview-1.json")
+	if err := os.WriteFile(preview, []byte(`{"schema_version":1,"number":1,"order":1,"summary":"x","css":"a{}","script":""}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if text, isErr := call(t, s, "delete_mark", `{"id":"M-2"}`); isErr {
 		t.Fatalf("error: %q", text)
 	}

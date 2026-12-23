@@ -1,6 +1,6 @@
 // Package httpapi serves the overlay script and the /marks endpoints, with
 // the origin check, and the token check unless require_token is false, in
-// front of every mark request.
+// front of every request under /marks, voice note audio included.
 package httpapi
 
 import (
@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,10 +71,10 @@ func New(dataDir string, origins []string, requireToken bool, script []byte, not
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	switch r.URL.Path {
-	case "/gmark.js":
+	switch {
+	case r.URL.Path == "/gmark.js":
 		h.serveScript(w, r)
-	case "/marks":
+	case r.URL.Path == "/marks" || strings.HasPrefix(r.URL.Path, "/marks/"):
 		h.serveMarks(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "not found")
@@ -95,7 +96,8 @@ func (h *handler) serveScript(w http.ResponseWriter, r *http.Request) {
 
 // serveMarks checks, in order: origin (403 without CORS headers), preflight
 // (204), token if required (401 with CORS headers, so the overlay can read
-// the status), then handles the request.
+// the status), then handles the request. Every path under /marks goes
+// through these checks, so an unknown path is a 404 only after them.
 func (h *handler) serveMarks(w http.ResponseWriter, r *http.Request) {
 	origins := r.Header.Values("Origin")
 	if len(origins) != 1 || !h.origins[origins[0]] {
@@ -105,7 +107,7 @@ func (h *handler) serveMarks(w http.ResponseWriter, r *http.Request) {
 	hdr := w.Header()
 	hdr.Set("Access-Control-Allow-Origin", origins[0])
 	hdr.Add("Vary", "Origin")
-	hdr.Set("Access-Control-Allow-Methods", "GET, POST")
+	hdr.Set("Access-Control-Allow-Methods", "GET, POST, DELETE")
 	hdr.Set("Access-Control-Allow-Headers", TokenHeader+", Content-Type")
 
 	if r.Method == http.MethodOptions {
@@ -113,6 +115,7 @@ func (h *handler) serveMarks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isCreate := r.URL.Path == "/marks" && r.Method == http.MethodPost
 	var token string
 	if h.requireToken {
 		var ok bool
@@ -121,7 +124,7 @@ func (h *handler) serveMarks(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, "missing or wrong token")
 			return
 		}
-	} else if r.Method == http.MethodPost {
+	} else if isCreate {
 		var ok bool
 		token, ok = h.tokenForBodyCheck()
 		if !ok {
@@ -130,15 +133,167 @@ func (h *handler) serveMarks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	switch r.Method {
-	case http.MethodGet:
-		h.listMarks(w, r)
-	case http.MethodPost:
-		h.createMark(w, r, token)
-	default:
-		hdr.Set("Allow", "GET, POST, OPTIONS")
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	if r.URL.Path == "/marks" {
+		switch r.Method {
+		case http.MethodGet:
+			h.listMarks(w, r)
+		case http.MethodPost:
+			h.createMark(w, r, token)
+		default:
+			methodNotAllowed(w, "GET, POST, OPTIONS")
+		}
+		return
 	}
+	h.serveMark(w, r)
+}
+
+// serveMark handles the paths of one saved mark:
+//
+//	DELETE /marks/M-<n>
+//	POST   /marks/M-<n>/voice
+//	GET    /marks/M-<n>/voice/<k>
+//
+// An ID that is not M-<n>, or a voice number that is not a positive
+// integer without leading zeros, is a 404.
+func (h *handler) serveMark(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/marks/"), "/")
+	if _, err := marks.ParseID(parts[0]); err != nil {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	id := parts[0]
+	switch {
+	case len(parts) == 1:
+		if r.Method != http.MethodDelete {
+			methodNotAllowed(w, "DELETE, OPTIONS")
+			return
+		}
+		h.deleteMark(w, id)
+	case len(parts) == 2 && parts[1] == "voice":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST, OPTIONS")
+			return
+		}
+		h.addVoice(w, r, id)
+	case len(parts) == 3 && parts[1] == "voice":
+		k, err := strconv.Atoi(parts[2])
+		if err != nil || k < 1 || strconv.Itoa(k) != parts[2] {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, "GET, OPTIONS")
+			return
+		}
+		h.serveVoice(w, r, id, k)
+	default:
+		writeError(w, http.StatusNotFound, "not found")
+	}
+}
+
+func methodNotAllowed(w http.ResponseWriter, allow string) {
+	w.Header().Set("Allow", allow)
+	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+}
+
+// deleteMark calls the same Delete as the MCP tool delete_mark, which also
+// removes the mark's voice notes and previews. Error replies never include
+// filesystem paths; the full error is logged.
+func (h *handler) deleteMark(w http.ResponseWriter, id string) {
+	err := h.store.Delete(id)
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, marks.ErrNotFound):
+		writeError(w, http.StatusNotFound, "mark not found")
+	case errors.Is(err, marks.ErrUnconfirmed):
+		h.log.Printf("%v", err)
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("mark %s was deleted but not confirmed on disk", id))
+	default:
+		h.log.Printf("cannot delete mark: %v", err)
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("cannot delete mark %s", id))
+	}
+}
+
+// addVoice streams the body, the raw audio, to a synced upload file and
+// adds it to the mark. The mark is checked before the body is read, and
+// again by AddVoice under the store lock.
+func (h *handler) addVoice(w http.ResponseWriter, r *http.Request, id string) {
+	extendDeadlines(w, true)
+	if _, err := h.store.Get(id); errors.Is(err, marks.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "mark not found")
+		return
+	} else if err != nil {
+		h.log.Printf("cannot read mark: %v", err)
+		writeError(w, http.StatusInternalServerError, "cannot read mark")
+		return
+	}
+	ext, ok := marks.VoiceExt(r.Header.Get("Content-Type"))
+	if !ok {
+		writeError(w, http.StatusUnsupportedMediaType, "voice notes must be audio/webm, audio/ogg, or audio/mp4")
+		return
+	}
+	u, ok := h.writeUpload(w, r.Body, ext)
+	if !ok {
+		return
+	}
+	saved, err := h.store.AddVoice(id, u)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusCreated, saved)
+	case errors.Is(err, marks.ErrNotFound):
+		writeError(w, http.StatusNotFound, "mark not found")
+	case errors.Is(err, marks.ErrUnconfirmed):
+		h.log.Printf("%v", err)
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("a voice note on %s was saved but not confirmed on disk", id))
+	default:
+		h.log.Printf("cannot save voice note: %v", err)
+		writeError(w, http.StatusInternalServerError, "cannot save voice note")
+	}
+}
+
+// writeUpload writes one voice note to a synced upload file. On failure it
+// sends the error reply and returns false.
+func (h *handler) writeUpload(w http.ResponseWriter, body io.Reader, ext string) (marks.Upload, bool) {
+	u, err := h.store.WriteUpload(body, ext)
+	switch {
+	case err == nil:
+		return u, true
+	case errors.Is(err, marks.ErrVoiceTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, "voice note is larger than 50 MiB")
+	case errors.Is(err, marks.ErrVoiceEmpty):
+		writeError(w, http.StatusBadRequest, "voice note is empty")
+	default:
+		h.log.Printf("cannot store voice note: %v", err)
+		writeError(w, http.StatusInternalServerError, "cannot store voice note")
+	}
+	return marks.Upload{}, false
+}
+
+// serveVoice streams one voice note. The file is opened once VoiceFile
+// returns, so the audio is sent without holding the store lock.
+func (h *handler) serveVoice(w http.ResponseWriter, r *http.Request, id string, k int) {
+	extendDeadlines(w, false)
+	path, mediaType, err := h.store.VoiceFile(id, k)
+	var f *os.File
+	if err == nil {
+		f, err = os.Open(path)
+	}
+	if errors.Is(err, marks.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "voice note not found")
+		return
+	}
+	if err != nil {
+		h.log.Printf("cannot read voice note: %v", err)
+		writeError(w, http.StatusInternalServerError, "cannot read voice note")
+		return
+	}
+	defer f.Close()
+	hdr := w.Header()
+	hdr.Set("Content-Type", mediaType)
+	hdr.Set("Cache-Control", "no-store")
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, "", time.Time{}, f)
 }
 
 // checkToken reads the current token from the token file and compares it
@@ -258,17 +413,8 @@ func (h *handler) createMarkWithVoice(w http.ResponseWriter, r *http.Request, to
 			writeError(w, http.StatusUnsupportedMediaType, "voice notes must be audio/webm, audio/ogg, or audio/mp4")
 			return
 		}
-		u, err := h.store.WriteUpload(part, ext)
-		switch {
-		case errors.Is(err, marks.ErrVoiceTooLarge):
-			writeError(w, http.StatusRequestEntityTooLarge, "voice note is larger than 50 MiB")
-			return
-		case errors.Is(err, marks.ErrVoiceEmpty):
-			writeError(w, http.StatusBadRequest, "voice note is empty")
-			return
-		case err != nil:
-			h.log.Printf("cannot store voice note: %v", err)
-			writeError(w, http.StatusInternalServerError, "cannot store voice note")
+		u, ok := h.writeUpload(w, part, ext)
+		if !ok {
 			return
 		}
 		uploads = append(uploads, u)

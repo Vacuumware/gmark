@@ -38,6 +38,11 @@
   var NO_MICROPHONE = "microphone not available";
   var TOO_LONG = "voice note too long";
   var BAD_FORMAT = "recording format not supported";
+  var VOICE_NOT_SAVED = "voice note not saved";
+  var VOICE_NOT_CONFIRMED = "voice note not confirmed; check the list before recording again";
+  var NOT_DELETED = "mark not deleted";
+  var DELETE_NOT_CONFIRMED = "delete not confirmed";
+  var CANNOT_PLAY = "voice note cannot be played";
 
   var HOST_STYLE = {
     all: "initial",
@@ -56,9 +61,15 @@
     ".gmark-root { font: 13px/1.3 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; color: #fff; }",
     ".gmark-marks { position: fixed; inset: 0; overflow: hidden; pointer-events: none; }",
     ".gmark-mark { position: absolute; border: 2px solid #e5484d; border-radius: 2px; pointer-events: none; }",
-    ".gmark-badge { position: absolute; left: -2px; top: -2px; min-width: 18px; height: 18px; padding: 0 4px;",
+    // The transparent padding makes a tap area of at least 32 x 32 pixels
+    // around the visible badge.
+    ".gmark-badge { position: absolute; left: -9px; top: -9px; margin: 0; padding: 7px; border: 0;",
+    "  background: transparent; color: inherit; font: inherit; pointer-events: none; touch-action: manipulation;",
+    "  -webkit-tap-highlight-color: transparent; }",
+    ".gmark-idle .gmark-badge { pointer-events: auto; cursor: pointer; }",
+    ".gmark-badge-label { display: block; min-width: 18px; height: 18px; padding: 0 4px;",
     "  border-radius: 2px 0 4px 0; background: #e5484d; color: #fff; font-size: 11px; font-weight: 600;",
-    "  line-height: 18px; text-align: center; pointer-events: none; }",
+    "  line-height: 18px; text-align: center; }",
     ".gmark-layer { position: fixed; inset: 0; display: none; background: transparent; cursor: crosshair;",
     "  pointer-events: auto; touch-action: none; user-select: none; -webkit-user-select: none;",
     "  -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }",
@@ -83,7 +94,8 @@
     ".gmark-record::before { content: ''; display: block; width: 16px; height: 16px; margin: auto;",
     "  border-radius: 50%; background: #e5484d; }",
     ".gmark-recording .gmark-record::before { border-radius: 2px; }",
-    ".gmark-finishing .gmark-record::before { width: 18px; height: 18px; border: 3px solid rgba(229, 72, 77, 0.3);",
+    ".gmark-finishing .gmark-record::before, .gmark-menu-uploading .gmark-mrecord::before {",
+    "  width: 18px; height: 18px; border: 3px solid rgba(229, 72, 77, 0.3);",
     "  border-top-color: #e5484d; background: transparent; animation: gmark-spin 0.8s linear infinite; }",
     ".gmark-cancel, .gmark-record { display: none; }",
     ".gmark-draft .gmark-cancel, .gmark-draft .gmark-record, .gmark-recording .gmark-cancel, .gmark-recording .gmark-record,",
@@ -104,7 +116,34 @@
     ".gmark-down .gmark-button { display: none; }",
     ".gmark-msg { position: fixed; display: none; max-width: 220px; padding: 6px 10px; border-radius: 6px;",
     "  background: #1c1c1c; color: #fff; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3); pointer-events: none; }",
-    ".gmark-msg.gmark-show { display: block; }"
+    ".gmark-msg.gmark-show { display: block; }",
+    ".gmark-panel { position: fixed; left: 8px; right: 8px; display: none; max-height: calc(50% - 16px);",
+    "  overflow: auto; padding: 12px; border-radius: 8px; background: #1c1c1c; color: #fff;",
+    "  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.4); pointer-events: auto; touch-action: manipulation;",
+    "  -webkit-tap-highlight-color: transparent; }",
+    ".gmark-at-bottom { bottom: calc(8px + env(safe-area-inset-bottom, 0px)); }",
+    ".gmark-at-top { top: calc(8px + env(safe-area-inset-top, 0px)); }",
+    ".gmark-menu .gmark-panel, .gmark-menu-recording .gmark-panel, .gmark-menu-uploading .gmark-panel,",
+    ".gmark-deleting .gmark-panel { display: block; }",
+    ".gmark-menu .gmark-button, .gmark-menu-recording .gmark-button, .gmark-menu-uploading .gmark-button,",
+    ".gmark-deleting .gmark-button { display: none; }",
+    ".gmark-title { margin: 0 0 8px; font-size: 15px; font-weight: 600; }",
+    ".gmark-list { margin: 0 0 8px; padding: 0; list-style: none; }",
+    ".gmark-list li { display: flex; align-items: center; gap: 8px; min-height: 36px; overflow-wrap: anywhere; }",
+    ".gmark-empty { margin: 0 0 8px; color: #aaa; }",
+    ".gmark-play { flex: none; width: 32px; height: 32px; margin: 0; padding: 0; border: 2px solid #fff;",
+    "  border-radius: 50%; background: transparent; color: #fff; font: 12px/1 system-ui, sans-serif; cursor: pointer; }",
+    ".gmark-actions { display: flex; gap: 12px; align-items: center; justify-content: flex-end; }",
+    ".gmark-tool { height: 44px; min-width: 44px; margin: 0; padding: 0 12px; border: 2px solid #fff;",
+    "  border-radius: 22px; background: #fff; color: #1c1c1c; font: 600 18px/1 system-ui, sans-serif; cursor: pointer; }",
+    ".gmark-mrecord { width: 44px; padding: 0; border-color: #e5484d; }",
+    ".gmark-mrecord::before { content: ''; display: block; width: 16px; height: 16px; margin: auto;",
+    "  border-radius: 50%; background: #e5484d; }",
+    ".gmark-menu-recording .gmark-mrecord::before { border-radius: 2px; }",
+    ".gmark-bin.gmark-sure { border-color: #e5484d; background: #e5484d; color: #fff; font-size: 14px; }",
+    ".gmark-menu-recording .gmark-bin, .gmark-menu-recording .gmark-close, .gmark-menu-recording .gmark-play,",
+    ".gmark-menu-uploading .gmark-bin, .gmark-menu-uploading .gmark-close, .gmark-menu-uploading .gmark-play,",
+    ".gmark-deleting .gmark-tool, .gmark-deleting .gmark-play { opacity: 0.5; cursor: default; }"
   ].join("\n");
 
   // Events on overlay controls never reach page listeners in the bubble phase.
@@ -129,11 +168,19 @@
   };
 
   var token = null; // the token in use; "" when no token is required; null while off
-  var state = "off"; // off, idle, armed, draft, recording, finishing, saving
+  // off, idle, armed, draft, recording, finishing, saving,
+  // menu, menu-recording, menu-uploading, deleting
+  var state = "off";
   var ui = null;
   var gesture = null;
   var draft = null; // {mark, box, pos, voices}: the unsaved mark, placed like a saved one, and its recordings
   var drawn = []; // {mark, box, pos}
+  // The open menu: its mark's ID, where the panel sits ("top" or "bottom"),
+  // whether the bin waits for its second tap, and whether an upload is in
+  // flight.
+  var menu = null;
+  var menuSeq = 0; // a menu upload or delete whose number is no longer menuSeq is ignored
+  var playing = null; // the voice note playing in the menu, {k, audio, url}
   // The recording in progress, {stream, recorder, chunks}, kept in one place
   // so dropRecording can always stop it. Replacing it marks a microphone
   // request that is still waiting as abandoned.
@@ -243,13 +290,14 @@
     var cancel = control("gmark-cancel", "\u00d7", "gmark: cancel mark");
     var record = control("gmark-record", "", "gmark: record a voice note");
     var button = control("gmark-button", "", "");
+    var panel = div("gmark-panel");
     var msg = div("gmark-msg");
-    root.append(marks, draftBox, layer, drag, cancel, record, button, msg);
+    root.append(marks, draftBox, layer, drag, cancel, record, button, panel, msg);
     shadow.appendChild(root);
 
     STOPPED_EVENTS.forEach(function (type) {
       layer.addEventListener(type, stop, { passive: false });
-      [cancel, record, button].forEach(function (el) {
+      [cancel, record, button, panel].forEach(function (el) {
         el.addEventListener(type, stop, { passive: true });
       });
     });
@@ -265,7 +313,7 @@
 
     ui = {
       host: host, root: root, marks: marks, draftBox: draftBox, layer: layer, drag: drag,
-      button: button, record: record, msg: msg
+      button: button, record: record, panel: panel, msg: msg
     };
     document.documentElement.appendChild(host);
     window.addEventListener("scroll", placeMarks, { capture: true, passive: true });
@@ -331,9 +379,10 @@
 
   // --- states ---
 
-  // Escape is caught only while armed or on a draft, where it cancels.
+  // Escape is caught only while armed, on a draft, or in a menu that is not
+  // recording, uploading, or deleting. It cancels or closes.
   function escapes(s) {
-    return s === "armed" || s === "draft";
+    return s === "armed" || s === "draft" || s === "menu";
   }
 
   // hasDraft reports whether a draft is open in state s.
@@ -341,15 +390,25 @@
     return s === "draft" || s === "recording" || s === "finishing" || s === "saving";
   }
 
-  // Leaving the draft states throws the draft and its recordings away.
+  function inMenu(s) {
+    return s === "menu" || s === "menu-recording" || s === "menu-uploading" || s === "deleting";
+  }
+
+  // keepsRecording reports whether a recording may still be running or
+  // finishing in state s.
+  function keepsRecording(s) {
+    return s === "recording" || s === "finishing" || s === "menu-recording" || s === "menu-uploading";
+  }
+
+  // Leaving the draft states throws the draft and its recordings away, and
+  // leaving the menu states closes the menu.
   function setState(next) {
     if (escapes(state) && !escapes(next)) window.removeEventListener("keydown", onKey, true);
     if (!escapes(state) && escapes(next)) window.addEventListener("keydown", onKey, true);
     if (state === "armed" && next !== "armed") endGesture();
-    if (!hasDraft(next)) {
-      dropRecording();
-      draft = null;
-    }
+    if (!keepsRecording(next)) dropRecording();
+    if (!hasDraft(next)) draft = null;
+    if (!inMenu(next)) closeMenu();
     state = next;
     if (!ui) return;
     ui.root.className = "gmark-root gmark-" + next;
@@ -358,6 +417,7 @@
     ui.button.setAttribute("aria-label", b[1]);
     ui.button.title = b[1];
     updateRecordButton();
+    if (menu) updateMenuButtons();
   }
 
   function updateRecordButton() {
@@ -613,9 +673,10 @@
 
   // request sends the token sent in a header, never in the URL, and no
   // token header when sent is "". A string body is sent as JSON; a FormData
-  // body as multipart. It resolves to {status, data} once the whole body is
-  // read, or rejects on a network error or after timeout milliseconds.
-  function request(method, path, sent, body, timeout) {
+  // body as multipart; a Blob with its own type. It resolves to {status,
+  // data} once the whole body is read, or rejects on a network error or
+  // after timeout milliseconds. With binary, data is a Blob for a 2xx reply.
+  function request(method, path, sent, body, timeout, binary) {
     var ctrl = new AbortController();
     var timer = setTimeout(function () {
       ctrl.abort();
@@ -632,6 +693,11 @@
       cache: "no-store"
     })
       .then(function (res) {
+        if (binary && res.ok) {
+          return res.blob().then(function (blob) {
+            return { status: res.status, data: blob };
+          });
+        }
         return res.text().then(function (text) {
           var data = null;
           try {
@@ -744,6 +810,12 @@
       return;
     }
     if (state !== "draft" || draft.voices.length >= MAX_VOICE_NOTES) return;
+    startRecording("recording");
+  }
+
+  // startRecording asks for the microphone and records in state next,
+  // "recording" on a draft or "menu-recording" in a menu.
+  function startRecording(next) {
     var md = navigator.mediaDevices;
     if (!window.isSecureContext || typeof MediaRecorder !== "function" || !md || !md.getUserMedia) {
       showMessage(NEEDS_HTTPS, 4000);
@@ -751,7 +823,7 @@
     }
     var r = { stream: null, recorder: null, chunks: [] };
     rec = r;
-    setState("recording");
+    setState(next);
     md.getUserMedia({ audio: true }).then(
       function (stream) {
         if (rec !== r) {
@@ -779,30 +851,36 @@
     );
   }
 
+  // recordingHome is the state a recording returns to.
+  function recordingHome() {
+    return menu ? "menu" : "draft";
+  }
+
   function recordingFailed(r) {
     if (rec !== r) return;
     dropRecording();
-    setState("draft");
+    setState(recordingHome());
     showMessage(NO_MICROPHONE, 4000);
   }
 
   // stopRecording ends the recording and keeps it. Before the microphone
   // was granted there is nothing to keep.
   function stopRecording() {
-    if (state !== "recording" || !rec) return;
+    if ((state !== "recording" && state !== "menu-recording") || !rec) return;
     if (!rec.recorder) {
       dropRecording();
-      setState("draft");
+      setState(recordingHome());
       return;
     }
-    setState("finishing");
+    setState(menu ? "menu-uploading" : "finishing");
     // After a recorder error the recorder may already be inactive, with its
     // last data and its stop event still to come; onstop finishes then.
     if (rec.recorder.state !== "inactive") rec.recorder.stop();
   }
 
-  // finishRecording joins the recorded data into one Blob and adds it to the
-  // draft, unless it is too long or in a format the server refuses.
+  // finishRecording joins the recorded data into one Blob, unless it is too
+  // long or in a format the server refuses. On a draft the Blob is added to
+  // the draft; in a menu it is uploaded straight away.
   function finishRecording(r) {
     if (rec !== r) return;
     rec = null;
@@ -810,9 +888,18 @@
     var first = r.chunks[0];
     var type = VOICE_TYPES[baseType(r.recorder.mimeType || (first && first.type) || "")];
     var voice = new Blob(r.chunks, { type: type || "" });
+    var problem = !type ? BAD_FORMAT : voice.size > MAX_VOICE_BYTES ? TOO_LONG : "";
+    if (menu) {
+      if (problem || !voice.size) {
+        setState("menu");
+        if (problem) showMessage(problem, 4000);
+      } else {
+        uploadVoice(voice);
+      }
+      return;
+    }
     setState("draft");
-    if (!type) showMessage(BAD_FORMAT, 4000);
-    else if (voice.size > MAX_VOICE_BYTES) showMessage(TOO_LONG, 4000);
+    if (problem) showMessage(problem, 4000);
     else if (voice.size > 0) draft.voices.push(voice);
     updateRecordButton();
   }
@@ -844,14 +931,21 @@
   }
 
   // A page kept in the back-forward cache can be shown again, so the draft
-  // is left usable without its unfinished recording. A save still in flight
-  // is ignored; it may have taken effect, so it is shown as unconfirmed.
+  // or menu is left usable without its unfinished recording. A save, upload,
+  // or delete still in flight is ignored; it may have taken effect, so it is
+  // shown as unconfirmed.
   function onPageHide() {
     dropRecording();
+    stopPlaying();
     if (state === "recording" || state === "finishing") setState("draft");
+    if (state === "menu-recording" || (state === "menu-uploading" && !menu.sending)) setState("menu");
     if (state === "saving") {
       saveSeq++;
       backToDraft(NOT_CONFIRMED);
+    }
+    if (state === "menu-uploading" || state === "deleting") {
+      menuSeq++;
+      menuUnconfirmed(state === "deleting" ? DELETE_NOT_CONFIRMED : VOICE_NOT_CONFIRMED);
     }
   }
 
@@ -880,24 +974,345 @@
     );
   }
 
+  // ignorePendingLoads drops the replies of loads already sent. Call it after
+  // changing a mark from a confirmed reply, since an older load would
+  // otherwise redraw the mark as it was before the change.
+  function ignorePendingLoads() {
+    loadSeq++;
+  }
+
   // --- numbered marks ---
 
   function markOf(d) {
     return d.mark;
   }
 
+  // drawMarks redraws the saved marks. An open menu is redrawn from its
+  // mark, or closed if its mark is gone.
   function drawMarks(list) {
     ui.marks.textContent = "";
     drawn = list.map(function (mark) {
       var box = div("gmark-mark");
-      var badge = document.createElement("span");
+      var badge = document.createElement("button");
+      badge.type = "button";
       badge.className = "gmark-badge";
-      badge.textContent = String(mark.number);
+      badge.setAttribute("aria-label", "gmark: open " + mark.id);
+      var label = document.createElement("span");
+      label.className = "gmark-badge-label";
+      label.textContent = String(mark.number);
+      badge.appendChild(label);
       box.appendChild(badge);
       ui.marks.appendChild(box);
-      return { mark: mark, box: box, pos: "" };
+      var d = { mark: mark, box: box, badge: badge, pos: "" };
+      STOPPED_EVENTS.forEach(function (type) {
+        badge.addEventListener(type, stop, { passive: true });
+      });
+      badge.addEventListener("click", function () {
+        openMenu(d);
+      });
+      return d;
     });
     placeMarks();
+    if (menu) {
+      if (drawnMark(menu.id)) renderMenu();
+      else setState("idle");
+    }
+  }
+
+  function drawnMark(id) {
+    for (var i = 0; i < drawn.length; i++) {
+      if (drawn[i].mark.id === id) return drawn[i];
+    }
+    return null;
+  }
+
+  // removeMark takes a deleted mark off the page and closes its menu.
+  function removeMark(id) {
+    ignorePendingLoads();
+    var d = drawnMark(id);
+    if (d) {
+      d.box.remove();
+      drawn.splice(drawn.indexOf(d), 1);
+    }
+    if (menu && menu.id === id) setState("idle");
+  }
+
+  // --- the mark's menu ---
+
+  // openMenu places the panel away from the badge: at the bottom when the
+  // badge's centre is in the top half of the viewport, else at the top.
+  function openMenu(d) {
+    if (state !== "idle") return;
+    var r = d.badge.getBoundingClientRect();
+    var place = r.top + r.height / 2 < window.innerHeight / 2 ? "bottom" : "top";
+    menu = { id: d.mark.id, place: place, sure: false, sending: false };
+    setState("menu");
+    renderMenu();
+  }
+
+  // closeMenu runs when the state leaves the menu states. Uploads and
+  // deletes still in flight are ignored from then on.
+  function closeMenu() {
+    if (!menu) return;
+    stopPlaying();
+    window.removeEventListener("pointerdown", onAnyDown, true);
+    menu = null;
+    menuSeq++;
+    if (ui) ui.panel.textContent = "";
+  }
+
+  // renderMenu rebuilds the panel from the mark as last received. All
+  // texts are set with textContent.
+  function renderMenu() {
+    var m = drawnMark(menu.id).mark;
+    var p = ui.panel;
+    p.className = "gmark-panel gmark-at-" + menu.place;
+    p.textContent = "";
+
+    var title = document.createElement("h2");
+    title.className = "gmark-title";
+    title.textContent = m.id;
+    p.appendChild(title);
+
+    var voices = m.voice_notes || [];
+    ui.plays = [];
+    p.appendChild(
+      itemList(voices, "No voice notes", function (li, v) {
+        var play = document.createElement("button");
+        play.type = "button";
+        play.className = "gmark-play";
+        play.addEventListener("click", function () {
+          onPlay(v.number);
+        });
+        ui.plays.push({ k: v.number, el: play });
+        var label = document.createElement("span");
+        label.textContent = "Voice note " + v.number;
+        li.append(play, label);
+      })
+    );
+    p.appendChild(
+      itemList(m.previews || [], "No previews", function (li, v) {
+        li.textContent = v.number + ". " + v.summary;
+      })
+    );
+
+    var actions = div("gmark-actions");
+    ui.menuRecord = tool("gmark-mrecord", "", onMenuRecord);
+    ui.bin = tool("gmark-bin", "\uD83D\uDDD1", onBin);
+    var close = tool("gmark-close", "\u00d7", onCloseMenu);
+    setLabel(close, "gmark: close menu");
+    actions.append(ui.menuRecord, ui.bin, close);
+    p.appendChild(actions);
+    updateMenuButtons();
+  }
+
+  function itemList(items, empty, fill) {
+    if (!items.length) {
+      var none = document.createElement("p");
+      none.className = "gmark-empty";
+      none.textContent = empty;
+      return none;
+    }
+    var ul = document.createElement("ul");
+    ul.className = "gmark-list";
+    items.forEach(function (item) {
+      var li = document.createElement("li");
+      fill(li, item);
+      ul.appendChild(li);
+    });
+    return ul;
+  }
+
+  function tool(className, text, onClick) {
+    var el = document.createElement("button");
+    el.type = "button";
+    el.className = "gmark-tool " + className;
+    el.textContent = text;
+    el.addEventListener("click", onClick);
+    return el;
+  }
+
+  function setLabel(el, text) {
+    el.setAttribute("aria-label", text);
+    el.title = text;
+  }
+
+  function updateMenuButtons() {
+    if (!ui.bin || !ui.panel.contains(ui.bin)) return;
+    setLabel(ui.menuRecord, state === "menu-recording" ? "gmark: stop recording" : "gmark: record a voice note");
+    ui.bin.classList.toggle("gmark-sure", menu.sure);
+    ui.bin.textContent = menu.sure ? "delete " + menu.id + "?" : "\uD83D\uDDD1";
+    setLabel(ui.bin, "gmark: delete " + menu.id);
+    ui.plays.forEach(function (p) {
+      var on = !!playing && playing.k === p.k;
+      p.el.textContent = on ? "\u25a0" : "\u25b6";
+      setLabel(p.el, (on ? "gmark: stop voice note " : "gmark: play voice note ") + p.k);
+    });
+  }
+
+  function onCloseMenu() {
+    if (state === "menu") setState("idle");
+  }
+
+  function onMenuRecord() {
+    if (state === "menu-recording") {
+      stopRecording();
+      return;
+    }
+    if (state !== "menu") return;
+    stopPlaying();
+    startRecording("menu-recording");
+  }
+
+  // uploadVoice sends a voice note recorded in the menu. A 5xx, timeout, or
+  // network error may have saved it after all, so it is not reported as a
+  // failure, and the marks are reloaded to show what the server has.
+  function uploadVoice(voice) {
+    var seq = ++menuSeq;
+    var sent = token;
+    var id = menu.id;
+    menu.sending = true;
+    request("POST", "/marks/" + id + "/voice", sent, voice, UPLOAD_TIMEOUT).then(
+      function (res) {
+        if (seq !== menuSeq) return;
+        menu.sending = false;
+        if (res.status === 401) menu401(sent, VOICE_NOT_SAVED);
+        else if (res.status === 201 && res.data && res.data.id === id) {
+          ignorePendingLoads();
+          var d = drawnMark(id);
+          if (d) d.mark = res.data;
+          setState("menu");
+          renderMenu();
+        } else if (res.status === 404) removeMark(id);
+        else if (res.status >= 400 && res.status < 500) {
+          setState("menu");
+          showMessage(VOICE_NOT_SAVED, 4000);
+        } else menuUnconfirmed(VOICE_NOT_CONFIRMED);
+      },
+      function () {
+        if (seq !== menuSeq) return;
+        menu.sending = false;
+        menuUnconfirmed(VOICE_NOT_CONFIRMED);
+      }
+    );
+  }
+
+  // The bin needs a second tap. Any other tap, in the menu or on the page,
+  // takes the first one back.
+  function onBin() {
+    if (state !== "menu") return;
+    if (!menu.sure) {
+      menu.sure = true;
+      window.addEventListener("pointerdown", onAnyDown, true);
+      updateMenuButtons();
+      return;
+    }
+    menu.sure = false;
+    window.removeEventListener("pointerdown", onAnyDown, true);
+    deleteMark();
+  }
+
+  function onAnyDown(e) {
+    if (!menu || e.composedPath().indexOf(ui.bin) !== -1) return;
+    menu.sure = false;
+    window.removeEventListener("pointerdown", onAnyDown, true);
+    updateMenuButtons();
+  }
+
+  // deleteMark deletes the menu's mark, with its voice notes and previews.
+  // A 5xx, timeout, or network error may have deleted it after all, so the
+  // marks are reloaded to show what the server has.
+  function deleteMark() {
+    var seq = ++menuSeq;
+    var sent = token;
+    var id = menu.id;
+    setState("deleting");
+    request("DELETE", "/marks/" + id, sent, null).then(
+      function (res) {
+        if (seq !== menuSeq) return;
+        if (res.status === 204 || res.status === 404) removeMark(id);
+        else if (res.status === 401) menu401(sent, NOT_DELETED);
+        else if (res.status >= 400 && res.status < 500) {
+          setState("menu");
+          showMessage(NOT_DELETED, 4000);
+        } else menuUnconfirmed(DELETE_NOT_CONFIRMED);
+      },
+      function () {
+        if (seq === menuSeq) menuUnconfirmed(DELETE_NOT_CONFIRMED);
+      }
+    );
+  }
+
+  // menu401 handles a 401 for an upload or delete as reject401 does. When
+  // the overlay stays on, the menu stays open and says the change was not
+  // made.
+  function menu401(sent, message) {
+    reject401(sent);
+    if (!menu) return;
+    setState("menu");
+    showMessage(message, 4000);
+  }
+
+  function menuUnconfirmed(message) {
+    setState("menu");
+    showMessage(message, 6000);
+    loadMarks();
+  }
+
+  // onPlay plays voice note k, or stops it if it is playing. The audio is
+  // fetched with the token header and never added to the page.
+  function onPlay(k) {
+    if (state !== "menu") return;
+    var again = !!playing && playing.k === k;
+    stopPlaying();
+    if (again) return;
+    var p = { k: k, audio: null, url: "" };
+    var sent = token;
+    playing = p;
+    updateMenuButtons();
+    request("GET", "/marks/" + menu.id + "/voice/" + k, sent, null, UPLOAD_TIMEOUT, true).then(
+      function (res) {
+        if (playing !== p) return;
+        if (res.status === 401) {
+          stopPlaying();
+          reject401(sent);
+          return;
+        }
+        if (res.status !== 200) {
+          playFailed(p);
+          return;
+        }
+        p.url = URL.createObjectURL(res.data);
+        p.audio = new Audio(p.url);
+        p.audio.onended = function () {
+          if (playing === p) stopPlaying();
+        };
+        p.audio.play().catch(function () {
+          playFailed(p);
+        });
+      },
+      function () {
+        playFailed(p);
+      }
+    );
+  }
+
+  function playFailed(p) {
+    if (playing !== p) return;
+    stopPlaying();
+    showMessage(CANNOT_PLAY, 4000);
+  }
+
+  function stopPlaying() {
+    var p = playing;
+    playing = null;
+    if (!p) return;
+    if (p.audio) {
+      p.audio.onended = null;
+      p.audio.pause();
+    }
+    if (p.url) URL.revokeObjectURL(p.url);
+    if (menu && ui) updateMenuButtons();
   }
 
   // placeMarks moves each outline to where its mark is now. It only reads
@@ -943,16 +1358,18 @@
   // --- messages ---
 
   // showMessage shows text for ms milliseconds near the viewport point x, y,
-  // or above the corner button when no point is given.
+  // or above the corner button when no point is given. A menu at the bottom
+  // moves it to the top, so the panel does not hide it.
   function showMessage(text, ms, x, y) {
     var m = ui.msg;
     var s = m.style;
     m.textContent = text;
     if (x === undefined) {
+      var atTop = !!menu && menu.place === "bottom";
       s.left = "auto";
-      s.top = "auto";
       s.right = "16px";
-      s.bottom = "72px";
+      s.top = atTop ? "16px" : "auto";
+      s.bottom = atTop ? "auto" : "72px";
     } else {
       s.right = "auto";
       s.bottom = "auto";

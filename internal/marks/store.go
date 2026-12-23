@@ -286,11 +286,12 @@ func (s *Store) List(url string) ([]*Saved, error) {
 	return list, nil
 }
 
-// Delete removes the mark with the given ID, then its folder. It first
-// raises .highest to at least the mark's number, so the number is never
-// reused. The folder is removed only once the removal of the mark file is
-// confirmed on disk, so a crash can never bring back a mark that lost some
-// of its voice notes.
+// Delete removes the mark with the given ID, then its folder with all its
+// voice notes and previews. It first raises .highest to at least the mark's
+// number, so the number is never reused. The folder is removed only once the
+// removal of the mark file is confirmed on disk, so a crash can never bring
+// back a mark that lost some of its voice notes or previews. HTTP and MCP
+// deletes both call it.
 func (s *Store) Delete(id string) error {
 	n, err := ParseID(id)
 	if err != nil {

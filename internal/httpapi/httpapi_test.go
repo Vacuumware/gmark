@@ -176,7 +176,7 @@ func wantCORS(t *testing.T, rec *httptest.ResponseRecorder, origin string) {
 	want := [][2]string{
 		{"Access-Control-Allow-Origin", origin},
 		{"Vary", "Origin"},
-		{"Access-Control-Allow-Methods", "GET, POST"},
+		{"Access-Control-Allow-Methods", "GET, POST, DELETE"},
 		{"Access-Control-Allow-Headers", "X-Gmark-Token, Content-Type"},
 	}
 	for _, kv := range want {
@@ -239,7 +239,7 @@ func TestScript(t *testing.T) {
 
 func TestUnknownPath(t *testing.T) {
 	s := newTestServer(t)
-	for _, path := range []string{"/", "/marks/", "/marks/M-1", "/gmark.css", "/token"} {
+	for _, path := range []string{"/", "/marks/", "/gmark.css", "/token", "/marksx"} {
 		rec := s.do(http.MethodGet, path, origin, s.token, "")
 		wantError(t, rec, http.StatusNotFound)
 	}

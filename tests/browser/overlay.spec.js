@@ -335,11 +335,12 @@ test.describe("mouse", () => {
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(badges(page)).toHaveText(["1"]);
-    // The badge sits on the target's top-left corner.
+    // Only the badge, on the target's top-left corner, takes clicks.
     const box = await page.locator("#target").boundingBox();
-    await page.mouse.click(box.x + 4, box.y + 4);
+    await page.mouse.click(box.x + box.width - 4, box.y + box.height - 4);
     await page.mouse.click(c.x, c.y);
     expect(await page.evaluate(() => window.targetClicks)).toBe(2);
+    expect(await overlayState(page)).toBe("idle");
   });
 
   test("element marks follow their element when the layout changes", async ({ page, gm }) => {
@@ -1249,6 +1250,498 @@ test.describe("voice notes on a draft", () => {
       expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
       expect(await trackStates(page)).toEqual(["ended"]);
       expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+    });
+  });
+});
+
+// --- the saved-mark menu (0002 spec §6.5, §6.6, §6.9) ---
+
+const VOICE_NOT_CONFIRMED = "voice note not confirmed; check the list before recording again";
+const panel = (page) => page.locator(".gmark-panel");
+const menuRecord = (page) => page.locator(".gmark-mrecord");
+const bin = (page) => page.locator(".gmark-bin");
+const closeButton = (page) => page.locator(".gmark-close");
+const plays = (page) => page.locator(".gmark-play");
+
+// savedMark saves a mark on #target and clears what the page has seen.
+async function savedMark(page, gm, tap = false) {
+  await open(page, gm);
+  await arm(page, tap);
+  const c = await center(page, "#target");
+  if (tap) await page.touchscreen.tap(c.x, c.y);
+  else await page.mouse.click(c.x, c.y);
+  await confirm(page, tap);
+  await waitForMarks(gm, 1);
+  await waitIdle(page);
+  await expect(badges(page)).toHaveText(["1"]);
+  await page.evaluate(() => {
+    window.pageEvents = [];
+    window.targetClicks = 0;
+  });
+}
+
+async function openMenu(page, tap = false, n = 0) {
+  if (tap) await badges(page).nth(n).tap();
+  else await badges(page).nth(n).click();
+  await expect.poll(() => overlayState(page)).toBe("menu");
+}
+
+// recordInMenu records for ms milliseconds in the open menu, then stops,
+// which uploads the note.
+async function recordInMenu(page, ms = 300, tap = false) {
+  const before = await page.evaluate(() => window.gmTracks.length);
+  if (tap) await menuRecord(page).tap();
+  else await menuRecord(page).click();
+  await expect.poll(() => overlayState(page)).toBe("menu-recording");
+  await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBeGreaterThan(before);
+  await page.waitForTimeout(ms);
+  if (tap) await menuRecord(page).tap();
+  else await menuRecord(page).click();
+}
+
+// fail500 answers method requests to path with a 500. With forward, the
+// request first reaches the gmark server and takes effect.
+function fail500(page, gm, path, method, forward) {
+  return page.route(gm.base + path, async (route) => {
+    if (route.request().method() !== method) return route.continue();
+    if (forward) {
+      const response = await route.fetch();
+      return route.fulfill({ response, status: 500 });
+    }
+    return route.fulfill({
+      status: 500,
+      contentType: "application/json",
+      headers: { "Access-Control-Allow-Origin": gm.origin },
+      body: '{"error":"disk"}'
+    });
+  });
+}
+
+// holdReloadAfterSave lets the page's first GET /marks through, then reads
+// the server's answer to the second one (the reload after a save) at once
+// but holds it back until release is called. held resolves once it is held.
+function holdReloadAfterSave(page, gm) {
+  let release;
+  let onHeld;
+  const released = new Promise((resolve) => (release = resolve));
+  const held = new Promise((resolve) => (onHeld = resolve));
+  let lists = 0;
+  const route = page.route(
+    (url) => url.href.startsWith(`${gm.base}/marks?`),
+    async (r) => {
+      if (r.request().method() !== "GET" || ++lists !== 2) return r.continue();
+      const response = await r.fetch();
+      onHeld();
+      await released;
+      await r.fulfill({ response }).catch(() => {});
+    }
+  );
+  return route.then(() => ({ held, release }));
+}
+
+// writePreview writes preview-<k>.json into a mark's folder, as an agent's
+// proposal would be stored.
+function writePreview(gm, id, k, order, summary) {
+  const folder = path.join(gm.dataDir, "marks", id);
+  fs.mkdirSync(folder, { recursive: true });
+  const preview = { schema_version: 1, number: k, order, created_at: "2026-12-23T10:00:00Z", summary, css: "", script: "" };
+  fs.writeFileSync(path.join(folder, `preview-${k}.json`), JSON.stringify(preview));
+}
+
+test.describe("saved-mark menu", () => {
+  test("the menu lists the agent's proposals by number, as text", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    writePreview(gm, "M-1", 2, 5, "Make it <b>red</b>");
+    writePreview(gm, "M-1", 1, 3, "Make the Choose Pro button green");
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await openMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText([
+      "1. Make the Choose Pro button green",
+      "2. Make it <b>red</b>"
+    ]);
+    expect(await panel(page).locator("b").count()).toBe(0);
+    await expect(panel(page)).toContainText("No voice notes");
+  });
+
+  test("a reload sent before a voice note upload does not hide the new note", async ({ page, gm }) => {
+    await trackMedia(page);
+    const hold = await holdReloadAfterSave(page, gm);
+    await savedMark(page, gm);
+    await hold.held;
+    await openMenu(page);
+    await recordInMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), hold.release()]);
+    await page.waitForTimeout(200);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+    expect(await overlayState(page)).toBe("menu");
+  });
+
+  test("a reload sent before a delete does not bring the mark back", async ({ page, gm }) => {
+    const hold = await holdReloadAfterSave(page, gm);
+    await savedMark(page, gm);
+    await hold.held;
+    await openMenu(page);
+    await bin(page).click();
+    await bin(page).click();
+    await waitIdle(page);
+    await expect(badges(page)).toHaveCount(0);
+    expect(gm.marks()).toEqual([]);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), hold.release()]);
+    await page.waitForTimeout(200);
+    await expect(badges(page)).toHaveCount(0);
+  });
+
+  test("a badge click opens the menu and the page does not see it", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await openMenu(page);
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+    await expect(panel(page)).toBeVisible();
+    await expect(panel(page).locator(".gmark-title")).toHaveText("M-1");
+    await expect(panel(page)).toContainText("No voice notes");
+    await expect(panel(page)).toContainText("No previews");
+    await expect(button(page)).toBeHidden();
+
+    // The page stays usable outside the panel.
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+    expect(await overlayState(page)).toBe("menu");
+
+    await closeButton(page).click();
+    await waitIdle(page);
+    await expect(panel(page)).toBeHidden();
+    await expect(button(page)).toBeVisible();
+  });
+
+  test("the badge has a 32-pixel tap area and keeps its visible size", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    const hit = await badges(page).boundingBox();
+    const shown = await page.locator(".gmark-badge-label").boundingBox();
+    expect(hit.width).toBeGreaterThanOrEqual(32);
+    expect(hit.height).toBeGreaterThanOrEqual(32);
+    // The visible badge sits on the target's top-left corner.
+    expect(shown).toMatchObject({ x: 40, y: 40, height: 18 });
+    expect(await page.locator(".gmark-badge-label").evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(RED);
+    // A click on the edge of the tap area, off the visible badge, still opens the menu.
+    await page.mouse.click(hit.x + 1, hit.y + 1);
+    await expect.poll(() => overlayState(page)).toBe("menu");
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+  });
+
+  test("drawing over a badge while armed makes a draft, not a menu", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await arm(page);
+    const badge = await badges(page).boundingBox();
+    await mouseDrag(page, { x: badge.x + 10, y: badge.y + 10 }, { x: 250, y: 150 });
+    await waitDraft(page);
+    await expect(panel(page)).toBeHidden();
+    await button(page).click();
+    const saved = await waitForMarks(gm, 2);
+    expect(saved[1].kind).toBe("box");
+  });
+
+  test("the menu opens away from the badge", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    const height = page.viewportSize().height;
+    await openMenu(page);
+    let box = await panel(page).boundingBox();
+    expect(box.y + box.height).toBe(height - 8);
+    expect(box.x).toBe(8);
+    expect(box.width).toBe(page.viewportSize().width - 16);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+
+    await arm(page);
+    await mouseDrag(page, { x: 600, y: height - 100 }, { x: 700, y: height - 40 });
+    await confirm(page);
+    await waitForMarks(gm, 2);
+    await waitIdle(page);
+    await openMenu(page, false, 1);
+    await expect(panel(page).locator(".gmark-title")).toHaveText("M-2");
+    box = await panel(page).boundingBox();
+    expect(box.y).toBe(8);
+
+    // The badge's current position counts, not the stored one.
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    await page.evaluate(() => (document.getElementById("target").style.top = "500px"));
+    await page.waitForTimeout(400);
+    await openMenu(page, false, 0);
+    expect((await panel(page).boundingBox()).y).toBe(8);
+  });
+
+  test("close and Escape close the menu, and the page does not see Escape", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await openMenu(page);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    await openMenu(page);
+    await closeButton(page).click();
+    await waitIdle(page);
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+    // Escape in idle reaches the page again.
+    await page.keyboard.press("Escape");
+    expect(await page.evaluate(() => window.pageEvents)).toEqual(["keydown:Escape"]);
+  });
+
+  test("record uploads a voice note and the list updates", async ({ page, gm }) => {
+    await trackMedia(page);
+    await savedMark(page, gm);
+    await openMenu(page);
+    const uploads = [];
+    page.on("request", (r) => r.method() === "POST" && r.url() === `${gm.base}/marks/M-1/voice` && uploads.push(r));
+
+    await menuRecord(page).click();
+    await expect.poll(() => overlayState(page)).toBe("menu-recording");
+    for (const el of [bin(page), closeButton(page)]) {
+      expect(await el.evaluate((e) => getComputedStyle(e).opacity)).toBe("0.5");
+    }
+    await closeButton(page).click();
+    await bin(page).click();
+    await page.keyboard.press("Escape");
+    expect(await overlayState(page)).toBe("menu-recording");
+    await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
+    await page.waitForTimeout(300);
+    await menuRecord(page).click();
+
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+    await expect.poll(() => overlayState(page)).toBe("menu");
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].headers()["content-type"]).toBe("audio/webm");
+    expect(await uploads[0].headerValue("x-gmark-token")).toBe(gm.token);
+    expect(await trackStates(page)).toEqual(["ended"]);
+
+    await recordInMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1", "Voice note 2"]);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm", "voice-2.webm"]);
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+  });
+
+  test("play fetches the note with the token and plays it outside the page", async ({ page, gm }) => {
+    await trackMedia(page);
+    // Records what is played; the real element still loads the audio.
+    await page.addInitScript(() => {
+      window.gmPlayed = [];
+      window.gmPaused = 0;
+      HTMLMediaElement.prototype.play = function () {
+        window.gmPlayed.push(this.src);
+        return Promise.resolve();
+      };
+      HTMLMediaElement.prototype.pause = function () {
+        window.gmPaused++;
+      };
+    });
+    await savedMark(page, gm);
+    await openMenu(page);
+    await recordInMenu(page);
+    await expect(plays(page)).toHaveCount(1);
+    await expect(plays(page)).toHaveText("\u25b6");
+
+    const [res] = await Promise.all([
+      page.waitForResponse((r) => r.url() === `${gm.base}/marks/M-1/voice/1` && r.request().method() === "GET"),
+      plays(page).click()
+    ]);
+    expect(res.status()).toBe(200);
+    expect(res.headers()["content-type"]).toBe("audio/webm");
+    expect(await res.request().headerValue("x-gmark-token")).toBe(gm.token);
+    await expect.poll(() => page.evaluate(() => window.gmPlayed.length)).toBe(1);
+    expect(await page.evaluate(() => window.gmPlayed[0])).toMatch(/^blob:/);
+    await expect(plays(page)).toHaveText("\u25a0");
+    expect(await page.evaluate(() => document.querySelectorAll("audio").length)).toBe(0);
+
+    await plays(page).click();
+    await expect(plays(page)).toHaveText("\u25b6");
+    expect(await page.evaluate(() => window.gmPaused)).toBe(1);
+
+    // Closing the menu stops a note that is playing.
+    await plays(page).click();
+    await expect(plays(page)).toHaveText("\u25a0");
+    await expect.poll(() => page.evaluate(() => window.gmPlayed.length)).toBe(2);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    expect(await page.evaluate(() => window.gmPaused)).toBe(2);
+  });
+
+  test("a 413 on upload shows 'voice note not saved'", async ({ page, gm }) => {
+    await trackMedia(page);
+    await page.route(`${gm.base}/marks/M-1/voice`, (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      return route.fulfill({
+        status: 413,
+        contentType: "application/json",
+        headers: { "Access-Control-Allow-Origin": gm.origin },
+        body: '{"error":"voice note is larger than 50 MiB"}'
+      });
+    });
+    await savedMark(page, gm);
+    await openMenu(page);
+    await recordInMenu(page);
+    await expect(message(page)).toHaveText("voice note not saved");
+    await expect.poll(() => overlayState(page)).toBe("menu");
+    await expect(panel(page)).toContainText("No voice notes");
+    expect(gm.voiceFiles("M-1")).toEqual([]);
+  });
+
+  test("a voice note for a mark deleted meanwhile removes the mark and closes the menu", async ({ page, gm }) => {
+    await trackMedia(page);
+    await savedMark(page, gm);
+    await openMenu(page);
+    await menuRecord(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
+    gm.deleteMark("M-1");
+    await menuRecord(page).click();
+    await waitIdle(page);
+    await expect(badges(page)).toHaveCount(0);
+    await expect(panel(page)).toBeHidden();
+  });
+
+  test("the bin needs two taps, and the mark is gone after a reload too", async ({ page, gm }) => {
+    await trackMedia(page);
+    await savedMark(page, gm);
+    await openMenu(page);
+    await recordInMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+
+    await bin(page).click();
+    await expect(bin(page)).toHaveText("delete M-1?");
+    expect(await bin(page).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(RED);
+    // Any other tap takes the first one back.
+    await panel(page).locator(".gmark-title").click();
+    await expect(bin(page)).not.toHaveText("delete M-1?");
+    await bin(page).click();
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await expect(bin(page)).not.toHaveText("delete M-1?");
+    expect(gm.marks()).toHaveLength(1);
+
+    const deletes = [];
+    page.on("request", (r) => r.method() === "DELETE" && deletes.push(r));
+    await bin(page).click();
+    await bin(page).click();
+    await waitIdle(page);
+    await expect(badges(page)).toHaveCount(0);
+    expect(deletes.map((r) => r.url())).toEqual([`${gm.base}/marks/M-1`]);
+    expect(await deletes[0].headerValue("x-gmark-token")).toBe(gm.token);
+    expect(gm.marks()).toEqual([]);
+    expect(gm.entries()).toEqual([".highest"]);
+
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await expect(button(page)).toBeVisible();
+    await expect(badges(page)).toHaveCount(0);
+  });
+
+  test.describe("unconfirmed results", () => {
+    test("a voice note upload that took effect shows the new note", async ({ page, gm }) => {
+      await trackMedia(page);
+      await fail500(page, gm, "/marks/M-1/voice", "POST", true);
+      await savedMark(page, gm);
+      await openMenu(page);
+      await Promise.all([page.waitForResponse(isMarksList(gm)), recordInMenu(page)]);
+      await expect(message(page)).toHaveText(VOICE_NOT_CONFIRMED);
+      await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+      expect(await overlayState(page)).toBe("menu");
+      expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    });
+
+    test("a voice note upload that did not take effect leaves the list unchanged", async ({ page, gm }) => {
+      await trackMedia(page);
+      await fail500(page, gm, "/marks/M-1/voice", "POST", false);
+      await savedMark(page, gm);
+      await openMenu(page);
+      await Promise.all([page.waitForResponse(isMarksList(gm)), recordInMenu(page)]);
+      await expect(message(page)).toHaveText(VOICE_NOT_CONFIRMED);
+      await expect(panel(page)).toContainText("No voice notes");
+      expect(await overlayState(page)).toBe("menu");
+      expect(gm.voiceFiles("M-1")).toEqual([]);
+    });
+
+    test("a delete that took effect removes the mark and closes the menu", async ({ page, gm }) => {
+      await fail500(page, gm, "/marks/M-1", "DELETE", true);
+      await savedMark(page, gm);
+      await openMenu(page);
+      await bin(page).click();
+      await Promise.all([page.waitForResponse(isMarksList(gm)), bin(page).click()]);
+      await expect(message(page)).toHaveText("delete not confirmed");
+      await waitIdle(page);
+      await expect(badges(page)).toHaveCount(0);
+      expect(gm.marks()).toEqual([]);
+    });
+
+    test("a delete that did not take effect keeps the menu open", async ({ page, gm }) => {
+      await fail500(page, gm, "/marks/M-1", "DELETE", false);
+      await savedMark(page, gm);
+      await openMenu(page);
+      await bin(page).click();
+      await Promise.all([page.waitForResponse(isMarksList(gm)), bin(page).click()]);
+      await expect(message(page)).toHaveText("delete not confirmed");
+      expect(await overlayState(page)).toBe("menu");
+      await expect(panel(page).locator(".gmark-title")).toHaveText("M-1");
+      await expect(badges(page)).toHaveText(["1"]);
+      await expect(bin(page)).not.toHaveText("delete M-1?");
+      expect(gm.marks()).toHaveLength(1);
+    });
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("tap the badge, record a note, and delete the mark", async ({ page, gm }) => {
+      await trackMedia(page);
+      await savedMark(page, gm, true);
+      await openMenu(page, true);
+      expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+      const box = await panel(page).boundingBox();
+      expect(box.y + box.height).toBe(915 - 8);
+
+      await recordInMenu(page, 300, true);
+      await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+      expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+
+      await bin(page).tap();
+      await bin(page).tap();
+      await waitIdle(page);
+      await expect(badges(page)).toHaveCount(0);
+      expect(gm.marks()).toEqual([]);
+      expect(gm.entries()).toEqual([".highest"]);
+      expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+    });
+
+    test("taps elsewhere on a mark still reach the page", async ({ page, gm }) => {
+      await savedMark(page, gm, true);
+      const c = await center(page, "#target");
+      await page.touchscreen.tap(c.x, c.y);
+      expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+      expect(await overlayState(page)).toBe("idle");
+    });
+  });
+
+  test.describe("without a required token", () => {
+    test.use({ gmConfig: { require_token: false } });
+
+    test("the menu records, plays, and deletes without a token", async ({ page, gm }) => {
+      await trackMedia(page);
+      const requests = [];
+      page.on("request", (r) => r.url().startsWith(`${gm.base}/marks/`) && r.method() !== "OPTIONS" && requests.push(r));
+      await page.addInitScript(() => {
+        HTMLMediaElement.prototype.play = () => Promise.resolve();
+      });
+      await open(page, gm, "index.html", "");
+      await arm(page);
+      await page.mouse.click(...Object.values(await center(page, "#target")));
+      await confirm(page);
+      await waitForMarks(gm, 1);
+      await waitIdle(page);
+      await openMenu(page);
+      await recordInMenu(page);
+      await expect(plays(page)).toHaveCount(1);
+      await plays(page).click();
+      await expect(plays(page)).toHaveText("\u25a0");
+      await bin(page).click();
+      await bin(page).click();
+      await waitIdle(page);
+      expect(gm.marks()).toEqual([]);
+      await expect.poll(() => requests.map((r) => r.method())).toEqual(["POST", "GET", "DELETE"]);
+      for (const r of requests) expect(await r.headerValue("x-gmark-token")).toBeNull();
     });
   });
 });
