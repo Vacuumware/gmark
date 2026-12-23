@@ -1,0 +1,41 @@
+#!/bin/sh
+# Example gmark notify command. It tells an agent that there is something new
+# to check, and nothing more: the agent reads the mark itself through MCP.
+#
+# Point notify.command in config.json at this file and set
+# GMARK_NOTIFY_WEBHOOK in the environment of gmark serve, for example
+#   GMARK_NOTIFY_WEBHOOK=https://example.invalid/wake-my-agent
+#
+# It sends one JSON message, such as
+#   {"source":"gmark","event":"new_mark","id":"M-8","message":"gmark: new mark M-8. Check it via MCP."}
+
+set -eu
+
+event=${GMARK_EVENT:-}
+id=${GMARK_MARK_ID:-}
+
+# Only known values go into the JSON, so nothing needs escaping.
+case ${id#M-} in
+"$id" | "" | 0* | *[!0-9]*)
+	echo "gmark-notify: GMARK_MARK_ID is not a mark ID like M-7" >&2
+	exit 1
+	;;
+esac
+case $event in
+new_mark) message="gmark: new mark $id. Check it via MCP." ;;
+voice_note) message="gmark: new voice note on $id. Check it via MCP." ;;
+*)
+	echo "gmark-notify: GMARK_EVENT must be new_mark or voice_note" >&2
+	exit 1
+	;;
+esac
+
+if [ -z "${GMARK_NOTIFY_WEBHOOK:-}" ]; then
+	echo "gmark-notify: GMARK_NOTIFY_WEBHOOK is not set" >&2
+	exit 1
+fi
+
+body='{"source":"gmark","event":"'$event'","id":"'$id'","message":"'$message'"}'
+
+# Replace this curl line with whatever wakes your agent.
+printf '%s' "$body" | curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @- "$GMARK_NOTIFY_WEBHOOK"

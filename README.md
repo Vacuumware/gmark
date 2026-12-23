@@ -137,7 +137,7 @@ If `notify.command` is set, gmark runs it after each new mark is saved:
 - runs in the background; killed with its child processes after `timeout` (default `10s`)
 - failures are logged to stderr and never retried; the mark is kept
 
-Use it to tell your agent that a new mark arrived.
+Use it to tell your agent that a new mark arrived. `examples/gmark-notify` (generic webhook) and `examples/gmark-notify-grokbot` (signed Grok Bot routine webhook) are small scripts for this; [AGENTS-SETUP.md](AGENTS-SETUP.md) explains how to set them up and how an agent should work with gmark.
 
 ## MCP
 
