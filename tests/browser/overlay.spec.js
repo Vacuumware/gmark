@@ -1,18 +1,35 @@
-// Browser tests for overlay/gmark.js (spec §12.2), against the real gmark
-// server. Touch drags use CDP Input.dispatchTouchEvent, because Playwright's
-// touchscreen helper only taps.
+// Browser tests for overlay/gmark.js (0001 spec §12.2 and 0002 spec §12.2),
+// against the real gmark server. Touch drags use CDP Input.dispatchTouchEvent,
+// because Playwright's touchscreen helper only taps.
+const fs = require("node:fs");
+const path = require("node:path");
 const { test, expect } = require("./fixtures");
 
 const MOBILE = { viewport: { width: 412, height: 915 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2.625 };
 
+const BLUE = "rgb(47, 111, 237)";
+const RED = "rgb(229, 72, 77)";
+const WHITE = "rgb(255, 255, 255)";
+const NOT_CONFIRMED = "save not confirmed; check the marks before saving again";
+
 // --- helpers ---
 
 const button = (page) => page.locator(".gmark-button");
+const cancelButton = (page) => page.locator(".gmark-cancel");
+const recordButton = (page) => page.locator(".gmark-record");
+const draftOutline = (page) => page.locator(".gmark-draft-mark");
 const badges = (page) => page.locator(".gmark-badge");
 const message = (page) => page.locator(".gmark-msg");
 
 function isMarksList(gm) {
   return (res) => res.request().method() === "GET" && res.url().startsWith(`${gm.base}/marks?`);
+}
+
+// posts records every POST /marks the page sends.
+function posts(page, gm) {
+  const list = [];
+  page.on("request", (r) => r.method() === "POST" && r.url() === `${gm.base}/marks` && list.push(r));
+  return list;
 }
 
 // open loads a page, optionally with an enable link, and waits until the
@@ -34,6 +51,17 @@ async function arm(page, touch = false) {
   if (touch) await button(page).tap();
   else await button(page).click();
   await expect.poll(() => overlayState(page)).toBe("armed");
+}
+
+async function waitDraft(page) {
+  await expect.poll(() => overlayState(page)).toBe("draft");
+}
+
+// confirm waits for the draft made by the last gesture and taps the check.
+async function confirm(page, touch = false) {
+  await waitDraft(page);
+  if (touch) await button(page).tap();
+  else await button(page).click();
 }
 
 async function waitForMarks(gm, n) {
@@ -76,6 +104,32 @@ async function mouseDrag(page, from, to) {
 
 const storedToken = (page) => page.evaluate(() => localStorage.getItem("gmark.token"));
 
+// setVisible makes the page report itself visible or hidden, as when its tab
+// is in the background, and tells listeners. Polling runs only while it is
+// visible.
+function setVisible(page, visible) {
+  return page.evaluate((v) => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (v ? "visible" : "hidden") });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, visible);
+}
+
+// look returns the computed colours and text of an overlay control.
+function look(locator) {
+  return locator.evaluate((el) => {
+    const s = getComputedStyle(el);
+    const dot = getComputedStyle(el, "::before");
+    return {
+      background: s.backgroundColor,
+      border: s.borderTopColor,
+      borderStyle: s.borderTopStyle,
+      color: s.color,
+      text: el.textContent,
+      dot: dot.content === "none" ? "" : dot.backgroundColor
+    };
+  });
+}
+
 // --- enabling ---
 
 test("enable link stores the token, removes the fragment, and mounts under <html>", async ({ page, gm }) => {
@@ -116,6 +170,7 @@ test("reopening the same enable link in an enabled tab reloads the saved marks",
   await open(page, gm);
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
+  await confirm(page);
   await waitForMarks(gm, 1);
   await waitIdle(page);
   await expect(badges(page)).toHaveText(["1"]);
@@ -162,6 +217,7 @@ test.describe("mouse", () => {
     await open(page, gm, "index.html?plan=pro");
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(m).toMatchObject({
       id: "M-1",
@@ -189,6 +245,7 @@ test.describe("mouse", () => {
     await open(page, gm);
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, ".two")));
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(m.element.selector).toBe("body > main > section > button:nth-of-type(2)");
     const found = await page.evaluate((s) => document.querySelector(s).textContent, m.element.selector);
@@ -199,6 +256,7 @@ test.describe("mouse", () => {
     await open(page, gm);
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#long")));
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(Array.from(m.element.text).length).toBe(200);
     expect(m.element.text.startsWith("\u00e9\u{1F600}")).toBe(true);
@@ -208,6 +266,7 @@ test.describe("mouse", () => {
     await open(page, gm);
     await arm(page);
     await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("box");
     expect(m.box.rect).toEqual({ x: 45, y: 265, width: 205, height: 65 });
@@ -229,6 +288,7 @@ test.describe("mouse", () => {
     await page.mouse.move(c.x + 40, c.y, { steps: 5 });
     await page.mouse.move(c.x + 3, c.y + 3, { steps: 5 });
     await page.mouse.up();
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("element");
     expect(m.element.selector).toBe("#target");
@@ -243,6 +303,10 @@ test.describe("mouse", () => {
     await page.mouse.move(700, 650, { steps: 5 });
     await expect(page.locator(".gmark-drag")).toBeVisible();
     await page.mouse.up();
+    await waitDraft(page);
+    await expect(button(page)).toBeVisible();
+    await expect(page.locator(".gmark-drag")).toBeHidden();
+    await confirm(page);
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(button(page)).toBeVisible();
@@ -277,20 +341,23 @@ test.describe("mouse", () => {
     await arm(page);
     const c = await center(page, "#target");
     await page.mouse.click(c.x, c.y);
+    await confirm(page);
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(badges(page)).toHaveText(["1"]);
-    // The badge sits on the target's top-left corner.
+    // Only the badge, on the target's top-left corner, takes clicks.
     const box = await page.locator("#target").boundingBox();
-    await page.mouse.click(box.x + 4, box.y + 4);
+    await page.mouse.click(box.x + box.width - 4, box.y + box.height - 4);
     await page.mouse.click(c.x, c.y);
     expect(await page.evaluate(() => window.targetClicks)).toBe(2);
+    expect(await overlayState(page)).toBe("idle");
   });
 
   test("element marks follow their element when the layout changes", async ({ page, gm }) => {
     await open(page, gm);
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
     await waitForMarks(gm, 1);
     const outline = page.locator(".gmark-mark");
     await expect.poll(async () => (await outline.boundingBox()).y).toBe(40);
@@ -304,6 +371,7 @@ test.describe("mouse", () => {
     await open(page, gm);
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
     const [mark] = await waitForMarks(gm, 1);
     expect(mark.element.selector).toBe("#target");
     const outline = page.locator(".gmark-mark");
@@ -351,6 +419,7 @@ test.describe("touch", () => {
     await arm(page, true);
     const c = await center(page, "#target");
     await page.touchscreen.tap(c.x, c.y);
+    await confirm(page, true);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("element");
     expect(m.element.selector).toBe("#target");
@@ -364,6 +433,7 @@ test.describe("touch", () => {
     await arm(page, true);
     const t = await touch(page);
     await t.drag({ x: 45, y: 265 }, { x: 250, y: 330 });
+    await confirm(page, true);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("box");
     expect(m.box.rect).toEqual({ x: 45, y: 265, width: 205, height: 65 });
@@ -376,6 +446,7 @@ test.describe("touch", () => {
     await arm(page, true);
     const t = await touch(page);
     await t.drag({ x: 100, y: 280 }, { x: 200, y: 40 });
+    await confirm(page, true);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("box");
     expect(m.box.rect).toEqual({ x: 100, y: 40, width: 100, height: 240 });
@@ -390,6 +461,9 @@ test.describe("touch", () => {
     await t.start(200, 600);
     await expect(button(page)).toBeHidden();
     await t.end();
+    await waitDraft(page);
+    await expect(button(page)).toBeVisible();
+    await confirm(page, true);
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(button(page)).toBeVisible();
@@ -417,6 +491,7 @@ test.describe("touch", () => {
     await send("touchMove", [{ x: c.x, y: c.y, id: 1 }, { x: 100, y: 800, id: 2 }]);
     await send("touchEnd", [{ x: c.x, y: c.y, id: 1 }]);
     await send("touchEnd", []);
+    await confirm(page, true);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("element");
     expect(m.element.selector).toBe("#target");
@@ -427,11 +502,1353 @@ test.describe("touch", () => {
     await arm(page, true);
     const c = await center(page, "#target");
     await page.touchscreen.tap(c.x, c.y);
+    await confirm(page, true);
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(badges(page)).toHaveText(["1"]);
     await page.touchscreen.tap(c.x, c.y);
     expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+  });
+});
+
+// --- drafts (0002 spec §6.1, §6.2, §6.4) ---
+
+test.describe("draft", () => {
+  test("a click makes a draft, and nothing is posted until the check", async ({ page, gm }) => {
+    const sent = posts(page, gm);
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+
+    await expect(draftOutline(page)).toBeVisible();
+    expect(await draftOutline(page).boundingBox()).toEqual({ x: 40, y: 40, width: 160, height: 44 });
+    expect(await look(draftOutline(page))).toMatchObject({ border: RED, borderStyle: "dashed", text: "" });
+    await expect(badges(page)).toHaveCount(0);
+    await page.waitForTimeout(500);
+    expect(sent).toHaveLength(0);
+    expect(gm.marks()).toEqual([]);
+
+    await button(page).click();
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.element.selector).toBe("#target");
+    await waitIdle(page);
+    await expect(draftOutline(page)).toBeHidden();
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(sent).toHaveLength(1);
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+  });
+
+  test("a drag makes a draft box", async ({ page, gm }) => {
+    const sent = posts(page, gm);
+    await open(page, gm);
+    await arm(page);
+    await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    await waitDraft(page);
+    expect(await draftOutline(page).boundingBox()).toEqual({ x: 45, y: 265, width: 205, height: 65 });
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+    await confirm(page);
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.box.rect).toEqual({ x: 45, y: 265, width: 205, height: 65 });
+  });
+
+  test("cancel and Escape throw the draft away and post nothing", async ({ page, gm }) => {
+    const sent = posts(page, gm);
+    await open(page, gm);
+    const c = await center(page, "#target");
+
+    await arm(page);
+    await page.mouse.click(c.x, c.y);
+    await waitDraft(page);
+    await cancelButton(page).click();
+    await waitIdle(page);
+    await expect(draftOutline(page)).toBeHidden();
+    await expect(cancelButton(page)).toBeHidden();
+
+    await arm(page);
+    await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    await waitDraft(page);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    await expect(draftOutline(page)).toBeHidden();
+
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+    expect(gm.marks()).toEqual([]);
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+    // The page works again.
+    await page.mouse.click(c.x, c.y);
+    expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+  });
+
+  test("gestures on a draft are ignored and do not reach the page", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    await page.mouse.click(...Object.values(await center(page, ".two")));
+    await page.mouse.wheel(0, 300);
+    expect(await overlayState(page)).toBe("draft");
+    await expect(page.locator(".gmark-drag")).toBeHidden();
+    expect(await draftOutline(page).boundingBox()).toEqual({ x: 40, y: 40, width: 160, height: 44 });
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents, window.scrollY])).toEqual([0, [], 0]);
+    await confirm(page);
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.element.selector).toBe("#target");
+  });
+
+  test("an element draft follows its element", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    await page.evaluate(() => (document.getElementById("target").style.top = "300px"));
+    await expect.poll(async () => (await draftOutline(page).boundingBox()).y).toBe(300);
+  });
+
+  test("buttons have the agreed positions and colours", async ({ page, gm }) => {
+    const sent = posts(page, gm);
+    await open(page, gm);
+    expect(await look(button(page))).toMatchObject({ background: WHITE, border: BLUE, color: BLUE, text: "+" });
+
+    // While drawing, the primary action is the filled blue cancel cross.
+    await arm(page);
+    expect(await look(button(page))).toMatchObject({ background: BLUE, color: WHITE, text: "\u00d7" });
+    await expect(cancelButton(page)).toBeHidden();
+    await expect(recordButton(page)).toBeHidden();
+
+    // On a draft: blue outline cancel, red outline record, filled blue check.
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    expect(await look(cancelButton(page))).toMatchObject({ background: WHITE, border: BLUE, color: BLUE, text: "\u00d7" });
+    expect(await look(recordButton(page))).toMatchObject({ background: WHITE, border: RED, dot: RED, text: "" });
+    expect(await look(button(page))).toMatchObject({ background: BLUE, border: BLUE, color: WHITE, text: "\u2713" });
+
+    const [l, m, r] = [
+      await cancelButton(page).boundingBox(),
+      await recordButton(page).boundingBox(),
+      await button(page).boundingBox()
+    ];
+    const vw = page.viewportSize().width;
+    expect(l.x).toBe(16);
+    expect(m.x + m.width / 2).toBe(vw / 2);
+    expect(r.x + r.width).toBe(vw - 16);
+    expect(new Set([l.y, m.y, r.y]).size).toBe(1);
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+  });
+
+  test("a rejected save returns to the draft, and the check can be tapped again", async ({ page, gm }) => {
+    let reject = true;
+    await page.route(`${gm.base}/marks`, (route) => {
+      if (route.request().method() !== "POST" || !reject) return route.continue();
+      return route.fulfill({
+        status: 400,
+        contentType: "application/json",
+        headers: { "Access-Control-Allow-Origin": gm.origin },
+        body: '{"error":"nope"}'
+      });
+    });
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
+    await expect(message(page)).toHaveText("mark not saved");
+    await waitDraft(page);
+    await expect(draftOutline(page)).toBeVisible();
+    expect(gm.marks()).toEqual([]);
+
+    reject = false;
+    await button(page).click();
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.element.selector).toBe("#target");
+    await waitIdle(page);
+  });
+
+  test("an unconfirmed save that took effect shows the new mark next to the draft", async ({ page, gm }) => {
+    await page.route(`${gm.base}/marks`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const response = await route.fetch();
+      return route.fulfill({ response, status: 500 });
+    });
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), button(page).click()]);
+    await expect(message(page)).toHaveText(NOT_CONFIRMED);
+    expect(gm.marks()).toHaveLength(1);
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(await overlayState(page)).toBe("draft");
+    await expect(draftOutline(page)).toBeVisible();
+  });
+
+  test("an unconfirmed save that did not take effect shows no new mark", async ({ page, gm }) => {
+    let fail = "500";
+    await page.route(`${gm.base}/marks`, (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      if (fail === "network") return route.abort();
+      return route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        headers: { "Access-Control-Allow-Origin": gm.origin },
+        body: '{"error":"disk"}'
+      });
+    });
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+
+    for (fail of ["500", "network"]) {
+      await Promise.all([page.waitForResponse(isMarksList(gm)), button(page).click()]);
+      await expect(message(page)).toHaveText(NOT_CONFIRMED);
+      expect(await overlayState(page)).toBe("draft");
+      await expect(draftOutline(page)).toBeVisible();
+      await expect(badges(page)).toHaveCount(0);
+      expect(gm.marks()).toEqual([]);
+    }
+
+    await cancelButton(page).click();
+    await waitIdle(page);
+    expect(gm.marks()).toEqual([]);
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("a tap makes a draft, and tapping the check saves it", async ({ page, gm }) => {
+      const sent = posts(page, gm);
+      await open(page, gm);
+      await arm(page, true);
+      await page.touchscreen.tap(...Object.values(await center(page, "#target")));
+      await waitDraft(page);
+      await expect(draftOutline(page)).toBeVisible();
+      await expect(cancelButton(page)).toBeVisible();
+      await expect(recordButton(page)).toBeVisible();
+      await page.waitForTimeout(300);
+      expect(sent).toHaveLength(0);
+      await button(page).tap();
+      const [m] = await waitForMarks(gm, 1);
+      expect(m.element.selector).toBe("#target");
+      await waitIdle(page);
+      await expect(badges(page)).toHaveText(["1"]);
+      expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+    });
+
+    test("a drawn box makes a draft, and tapping cancel posts nothing", async ({ page, gm }) => {
+      const sent = posts(page, gm);
+      await open(page, gm);
+      await arm(page, true);
+      const t = await touch(page);
+      await t.drag({ x: 45, y: 265 }, { x: 250, y: 330 });
+      await waitDraft(page);
+      expect(await draftOutline(page).boundingBox()).toEqual({ x: 45, y: 265, width: 205, height: 65 });
+      await cancelButton(page).tap();
+      await waitIdle(page);
+      await page.waitForTimeout(300);
+      expect(sent).toHaveLength(0);
+      expect(gm.marks()).toEqual([]);
+      expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+    });
+
+    test("buttons sit along the bottom edge", async ({ page, gm }) => {
+      await open(page, gm);
+      await arm(page, true);
+      await page.touchscreen.tap(...Object.values(await center(page, "#target")));
+      await waitDraft(page);
+      const boxes = [
+        await cancelButton(page).boundingBox(),
+        await recordButton(page).boundingBox(),
+        await button(page).boundingBox()
+      ];
+      expect(boxes.map((b) => b.x + b.width / 2)).toEqual([38, 206, 374]);
+      expect(boxes.map((b) => b.y + b.height)).toEqual([899, 899, 899]);
+    });
+  });
+});
+
+// --- voice notes on a draft (0002 spec §6.2, §6.3, §6.4) ---
+
+// trackMedia wraps getUserMedia only to keep the tracks it returns, and
+// counts the recorders made; the real APIs still run. With hold, each
+// microphone request waits until window.gmRelease() is called.
+function trackMedia(page, { hold = false } = {}) {
+  return page.addInitScript((hold) => {
+    window.gmTracks = [];
+    window.gmRecorders = 0;
+    const md = navigator.mediaDevices;
+    if (!md) return; // not a secure context
+    const real = md.getUserMedia.bind(md);
+    let release;
+    const released = new Promise((r) => (release = r));
+    window.gmRelease = release;
+    md.getUserMedia = async (c) => {
+      if (hold) await released;
+      const stream = await real(c);
+      window.gmTracks.push(...stream.getTracks());
+      return stream;
+    };
+    const Real = window.MediaRecorder;
+    window.MediaRecorder = class extends Real {
+      constructor(...args) {
+        super(...args);
+        window.gmRecorders++;
+        window.gmRecorder = this;
+      }
+    };
+  }, hold);
+}
+
+const trackStates = (page) => page.evaluate(() => window.gmTracks.map((t) => t.readyState));
+
+// recordNote records for ms milliseconds on the open draft.
+async function recordNote(page, ms = 300, tap = false) {
+  const before = await page.evaluate(() => window.gmTracks.length);
+  if (tap) await recordButton(page).tap();
+  else await recordButton(page).click();
+  await expect.poll(() => overlayState(page)).toBe("recording");
+  await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBeGreaterThan(before);
+  await page.waitForTimeout(ms);
+  if (tap) await recordButton(page).tap();
+  else await recordButton(page).click();
+  await waitDraft(page);
+}
+
+async function draftOnTarget(page, gm) {
+  await open(page, gm);
+  await arm(page);
+  await page.mouse.click(...Object.values(await center(page, "#target")));
+  await waitDraft(page);
+}
+
+const voiceSizes = (gm, id) => gm.voiceFiles(id).map((f) => fs.statSync(path.join(gm.dataDir, "marks", id, f)).size);
+
+test.describe("voice notes on a draft", () => {
+  test("record shows stop, and check and cancel are disabled while recording and finishing", async ({ page, gm }) => {
+    await trackMedia(page);
+    // The real stop is delayed, so the finishing state can be seen.
+    await page.addInitScript(() => {
+      const stop = MediaRecorder.prototype.stop;
+      MediaRecorder.prototype.stop = function () {
+        setTimeout(() => stop.call(this), 800);
+      };
+    });
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+
+    await recordButton(page).click();
+    await expect.poll(() => overlayState(page)).toBe("recording");
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+    const dot = () => recordButton(page).evaluate((el) => {
+      const s = getComputedStyle(el, "::before");
+      return { background: s.backgroundColor, radius: s.borderTopLeftRadius, animation: s.animationName };
+    });
+    expect(await dot()).toEqual({ background: RED, radius: "2px", animation: "none" });
+    for (const el of [cancelButton(page), button(page)]) {
+      expect(await el.evaluate((e) => getComputedStyle(e).opacity)).toBe("0.5");
+    }
+    await cancelButton(page).click();
+    await button(page).click();
+    await page.keyboard.press("Escape");
+    expect(await overlayState(page)).toBe("recording");
+
+    await recordButton(page).click();
+    expect(await overlayState(page)).toBe("finishing");
+    expect((await dot()).animation).toBe("gmark-spin");
+    await cancelButton(page).click();
+    await button(page).click();
+    await recordButton(page).click();
+    expect(await overlayState(page)).toBe("finishing");
+
+    await waitDraft(page);
+    expect(await trackStates(page)).toEqual(["ended"]);
+    expect((await dot()).radius).toBe("50%");
+    expect(sent).toHaveLength(0);
+    expect(gm.entries()).toEqual([]);
+
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    expect(sent).toHaveLength(1);
+  });
+
+  test("check sends multipart with the recordings in order", async ({ page, gm }) => {
+    await trackMedia(page);
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordNote(page, 200);
+    await recordNote(page, 1500);
+    expect(sent).toHaveLength(0);
+    expect(gm.entries()).toEqual([]);
+
+    await button(page).click();
+    await waitIdle(page);
+    await waitForMarks(gm, 1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].headers()["content-type"]).toMatch(/^multipart\/form-data; boundary=/);
+    const body = sent[0].postDataBuffer().toString("latin1");
+    const names = [...body.matchAll(/name="([^"]+)"/g)].map((m) => m[1]);
+    expect(names).toEqual(["mark", "voice", "voice"]);
+    expect([...body.matchAll(/Content-Type: ([^\r]+)/g)].map((m) => m[1])).toEqual(["application/json", "audio/webm", "audio/webm"]);
+
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm", "voice-2.webm"]);
+    const [first, second] = voiceSizes(gm, "M-1");
+    expect(first).toBeGreaterThan(0);
+    expect(second).toBeGreaterThan(first);
+    expect(await trackStates(page)).toEqual(["ended", "ended"]);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+
+  test("cancel drops the recordings and nothing reaches the server", async ({ page, gm }) => {
+    await trackMedia(page);
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await cancelButton(page).click();
+    await waitIdle(page);
+
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    await recordNote(page);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+    expect(gm.entries()).toEqual([]);
+    expect(await trackStates(page)).toEqual(["ended", "ended"]);
+  });
+
+  test("after ten recordings record is disabled", async ({ page, gm }) => {
+    test.setTimeout(60000);
+    await trackMedia(page);
+    await draftOnTarget(page, gm);
+    for (let i = 0; i < 10; i++) await recordNote(page, 100);
+    await expect(recordButton(page)).toHaveClass(/gmark-full/);
+    expect(await recordButton(page).evaluate((e) => getComputedStyle(e).opacity)).toBe("0.5");
+    await recordButton(page).click();
+    await page.waitForTimeout(300);
+    expect(await overlayState(page)).toBe("draft");
+    expect(await page.evaluate(() => window.gmRecorders)).toBe(10);
+
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toHaveLength(10);
+  });
+
+  test("on a page that is not a secure context, record shows why it cannot record", async ({ page, gm }) => {
+    const sent = posts(page, gm);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.goto(gm.insecureUrl("index.html", gm.token))]);
+    expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    await expect(recordButton(page)).toBeVisible();
+    await recordButton(page).click();
+    await expect(message(page)).toHaveText("recording needs HTTPS or localhost");
+    expect(await overlayState(page)).toBe("draft");
+
+    await button(page).click();
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.url).toBe(`${new URL(gm.insecureUrl()).origin}/index.html`);
+    expect(sent[0].headers()["content-type"]).toBe("application/json");
+  });
+
+  test("a denied microphone leaves the draft working", async ({ page, gm }) => {
+    await page.addInitScript(() => {
+      navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("denied", "NotAllowedError"));
+    });
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect(message(page)).toHaveText("microphone not available");
+    await waitDraft(page);
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual([]);
+  });
+
+  test("a recorder that reports video/webm is sent as audio/webm", async ({ page, gm }) => {
+    await trackMedia(page);
+    await page.addInitScript(() => {
+      Object.defineProperty(MediaRecorder.prototype, "mimeType", { get: () => "video/webm;codecs=vp8,opus" });
+    });
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(sent[0].postDataBuffer().toString("latin1")).toContain("Content-Type: audio/webm\r\n");
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+  });
+
+  test("a recording in an unsupported format is dropped and not sent", async ({ page, gm }) => {
+    await trackMedia(page);
+    await page.addInitScript(() => {
+      Object.defineProperty(MediaRecorder.prototype, "mimeType", { get: () => "audio/x-unknown" });
+    });
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await expect(message(page)).toHaveText("recording format not supported");
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].headers()["content-type"]).toBe("application/json");
+    expect(gm.voiceFiles("M-1")).toEqual([]);
+  });
+
+  test("a failed save keeps the recordings", async ({ page, gm }) => {
+    await trackMedia(page);
+    let reject = true;
+    await page.route(`${gm.base}/marks`, (route) => {
+      if (route.request().method() !== "POST" || !reject) return route.continue();
+      return route.fulfill({
+        status: 413,
+        contentType: "application/json",
+        headers: { "Access-Control-Allow-Origin": gm.origin },
+        body: '{"error":"too large"}'
+      });
+    });
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await button(page).click();
+    await expect(message(page)).toHaveText("mark not saved");
+    await waitDraft(page);
+    expect(gm.entries()).toEqual([]);
+
+    reject = false;
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+  });
+
+  test("an unconfirmed save that took effect shows the new mark with its voice note", async ({ page, gm }) => {
+    await trackMedia(page);
+    await page.route(`${gm.base}/marks`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const response = await route.fetch();
+      return route.fulfill({ response, status: 500 });
+    });
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), button(page).click()]);
+    await expect(message(page)).toHaveText(NOT_CONFIRMED);
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    expect(await overlayState(page)).toBe("draft");
+    await expect(draftOutline(page)).toBeVisible();
+  });
+
+  test("an unconfirmed save that did not take effect keeps the draft and its recording", async ({ page, gm }) => {
+    await trackMedia(page);
+    let fail = true;
+    await page.route(`${gm.base}/marks`, (route) => {
+      if (route.request().method() !== "POST" || !fail) return route.continue();
+      return route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        headers: { "Access-Control-Allow-Origin": gm.origin },
+        body: '{"error":"disk"}'
+      });
+    });
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), button(page).click()]);
+    await expect(message(page)).toHaveText(NOT_CONFIRMED);
+    await expect(badges(page)).toHaveCount(0);
+    expect(await overlayState(page)).toBe("draft");
+    expect(gm.entries()).toEqual([]);
+
+    fail = false;
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+  });
+
+  test("a 401 while recording turns the overlay off and stops the microphone", async ({ page, gm }) => {
+    await trackMedia(page);
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+    const old = gm.token;
+    gm.rotate();
+    // Reopening the enable link reloads the marks, which now gets a 401.
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.evaluate((t) => (location.hash = "#gmark=" + t), old)]);
+    await expect.poll(() => overlayState(page)).toBe("none");
+    expect(await trackStates(page)).toEqual(["ended"]);
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+    expect(gm.entries()).toEqual([]);
+  });
+
+  test("a microphone request answered after the overlay turned off starts no recording", async ({ page, gm }) => {
+    await trackMedia(page, { hold: true });
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => overlayState(page)).toBe("recording");
+    const old = gm.token;
+    gm.rotate();
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.evaluate((t) => (location.hash = "#gmark=" + t), old)]);
+    await expect.poll(() => overlayState(page)).toBe("none");
+
+    await page.evaluate(() => window.gmRelease());
+    await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
+    await expect.poll(() => trackStates(page)).toEqual(["ended"]);
+    expect(await page.evaluate(() => window.gmRecorders)).toBe(0);
+  });
+
+  test("stop before the microphone is granted keeps nothing", async ({ page, gm }) => {
+    await trackMedia(page, { hold: true });
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => overlayState(page)).toBe("recording");
+    await recordButton(page).click();
+    await waitDraft(page);
+    await page.evaluate(() => window.gmRelease());
+    await expect.poll(() => trackStates(page)).toEqual(["ended"]);
+    expect(await page.evaluate(() => window.gmRecorders)).toBe(0);
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual([]);
+  });
+
+  test("a recorder error keeps the audio it still delivers", async ({ page, gm }) => {
+    await trackMedia(page);
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+    await page.waitForTimeout(500);
+    // A failing recorder is inactive when its error fires; its last data and
+    // its stop event follow.
+    await page.evaluate(() => {
+      const r = window.gmRecorder;
+      r.stop();
+      r.dispatchEvent(new Event("error"));
+    });
+    await waitDraft(page);
+    expect(await trackStates(page)).toEqual(["ended"]);
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    expect(voiceSizes(gm, "M-1")[0]).toBeGreaterThan(0);
+  });
+
+  for (const phase of ["recording", "finishing"]) {
+    test(`pagehide while ${phase} leaves a usable draft when the page is shown again`, async ({ page, gm }) => {
+      await trackMedia(page);
+      // The first stop is held back, so the finishing state lasts.
+      await page.addInitScript(() => {
+        const stop = MediaRecorder.prototype.stop;
+        let first = true;
+        MediaRecorder.prototype.stop = function () {
+          if (!first) return stop.call(this);
+          first = false;
+          setTimeout(() => stop.call(this), 800);
+        };
+      });
+      const sent = posts(page, gm);
+      await draftOnTarget(page, gm);
+      await recordButton(page).click();
+      await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+      await page.waitForTimeout(300);
+      if (phase === "finishing") {
+        await recordButton(page).click();
+        expect(await overlayState(page)).toBe("finishing");
+      }
+      // What the browser sends when the page goes into, and comes back from,
+      // the back-forward cache.
+      await page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      });
+      expect(await overlayState(page)).toBe("draft");
+      expect(await trackStates(page)).toEqual(["ended"]);
+      await page.waitForTimeout(1000);
+      expect(await overlayState(page)).toBe("draft");
+      expect(sent).toHaveLength(0);
+
+      await recordNote(page);
+      await button(page).click();
+      await waitForMarks(gm, 1);
+      expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    });
+  }
+
+  test("pagehide while saving ignores the save's result and leaves the draft unconfirmed", async ({ page, gm }) => {
+    await trackMedia(page);
+    let release;
+    const released = new Promise((r) => (release = r));
+    let answered;
+    const answer = new Promise((r) => (answered = r));
+    await page.route(`${gm.base}/marks`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      await released;
+      const response = await route.fetch();
+      await route.fulfill({ response });
+      answered(response.status());
+    });
+    await draftOnTarget(page, gm);
+    await recordNote(page);
+    await button(page).click();
+    expect(await overlayState(page)).toBe("saving");
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    });
+    expect(await overlayState(page)).toBe("draft");
+    await expect(message(page)).toHaveText(NOT_CONFIRMED);
+
+    release();
+    expect(await answer).toBe(201);
+    await waitForMarks(gm, 1);
+    await page.waitForTimeout(300);
+    expect(await overlayState(page)).toBe("draft");
+    await expect(draftOutline(page)).toBeVisible();
+    await expect(message(page)).toHaveText(NOT_CONFIRMED);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    // The next poll shows the mark the save made, next to the draft.
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(await overlayState(page)).toBe("draft");
+  });
+
+  test("a recording over 50 MiB is dropped in the browser and the draft still works", async ({ page, gm }) => {
+    await trackMedia(page);
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+    await expect.poll(() => page.evaluate(() => window.gmRecorder.state)).toBe("recording");
+    // The recorder hands over 50 MiB at once; its own data follows on stop.
+    await page.evaluate(() => {
+      const big = new Blob([new Uint8Array(50 * 1024 * 1024)], { type: "audio/webm" });
+      window.gmRecorder.dispatchEvent(new BlobEvent("dataavailable", { data: big }));
+    });
+    await page.waitForTimeout(200);
+    await recordButton(page).click();
+    await waitDraft(page);
+    await expect(message(page)).toHaveText("voice note too long");
+    expect(await trackStates(page)).toEqual(["ended"]);
+    expect(sent).toHaveLength(0);
+
+    await recordNote(page);
+    await button(page).click();
+    await waitForMarks(gm, 1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].postDataBuffer().length).toBeLessThan(1024 * 1024);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("tap record, tap stop, and tap the check saves the mark with its voice note", async ({ page, gm }) => {
+      await trackMedia(page);
+      const sent = posts(page, gm);
+      await open(page, gm);
+      await arm(page, true);
+      await page.touchscreen.tap(...Object.values(await center(page, "#target")));
+      await waitDraft(page);
+      await recordNote(page, 300, true);
+      expect(sent).toHaveLength(0);
+      await button(page).tap();
+      await waitForMarks(gm, 1);
+      await waitIdle(page);
+      expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+      expect(await trackStates(page)).toEqual(["ended"]);
+      expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+    });
+  });
+});
+
+// --- the saved-mark menu (0002 spec §6.5, §6.6, §6.9) ---
+
+const VOICE_NOT_CONFIRMED = "voice note not confirmed; check the list before recording again";
+const panel = (page) => page.locator(".gmark-panel");
+const menuRecord = (page) => page.locator(".gmark-mrecord");
+const bin = (page) => page.locator(".gmark-bin");
+const closeButton = (page) => page.locator(".gmark-close");
+const plays = (page) => page.locator(".gmark-play");
+
+// savedMark saves a mark on #target and clears what the page has seen.
+async function savedMark(page, gm, tap = false) {
+  await open(page, gm);
+  await arm(page, tap);
+  const c = await center(page, "#target");
+  if (tap) await page.touchscreen.tap(c.x, c.y);
+  else await page.mouse.click(c.x, c.y);
+  await confirm(page, tap);
+  await waitForMarks(gm, 1);
+  await waitIdle(page);
+  await expect(badges(page)).toHaveText(["1"]);
+  await page.evaluate(() => {
+    window.pageEvents = [];
+    window.targetClicks = 0;
+  });
+}
+
+// binLook returns whether the bin shows its icon, its text, and its size.
+function binLook(page) {
+  return bin(page).evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { icon: !!el.querySelector("svg"), text: el.textContent, width: r.width, height: r.height };
+  });
+}
+
+async function openMenu(page, tap = false, n = 0) {
+  if (tap) await badges(page).nth(n).tap();
+  else await badges(page).nth(n).click();
+  await expect.poll(() => overlayState(page)).toBe("menu");
+}
+
+// recordInMenu records for ms milliseconds in the open menu, then stops,
+// which uploads the note.
+async function recordInMenu(page, ms = 300, tap = false) {
+  const before = await page.evaluate(() => window.gmTracks.length);
+  if (tap) await menuRecord(page).tap();
+  else await menuRecord(page).click();
+  await expect.poll(() => overlayState(page)).toBe("menu-recording");
+  await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBeGreaterThan(before);
+  await page.waitForTimeout(ms);
+  if (tap) await menuRecord(page).tap();
+  else await menuRecord(page).click();
+}
+
+// fail500 answers method requests to path with a 500. With forward, the
+// request first reaches the gmark server and takes effect.
+function fail500(page, gm, path, method, forward) {
+  return page.route(gm.base + path, async (route) => {
+    if (route.request().method() !== method) return route.continue();
+    if (forward) {
+      const response = await route.fetch();
+      return route.fulfill({ response, status: 500 });
+    }
+    return route.fulfill({
+      status: 500,
+      contentType: "application/json",
+      headers: { "Access-Control-Allow-Origin": gm.origin },
+      body: '{"error":"disk"}'
+    });
+  });
+}
+
+// holdReloadAfterSave lets GET /marks through until a mark is posted, then
+// reads the server's answer to the next one (the reload after the save, or
+// a poll sent while saving) at once but holds it back until release is
+// called. held resolves once it is held.
+function holdReloadAfterSave(page, gm) {
+  let release;
+  let onHeld;
+  const released = new Promise((resolve) => (release = resolve));
+  const held = new Promise((resolve) => (onHeld = resolve));
+  let posted = false;
+  let holding = false;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && r.url() === `${gm.base}/marks`) posted = true;
+  });
+  const route = page.route(
+    (url) => url.href.startsWith(`${gm.base}/marks?`),
+    async (r) => {
+      if (r.request().method() !== "GET" || !posted || holding) return r.continue();
+      holding = true;
+      const response = await r.fetch();
+      onHeld();
+      await released;
+      await r.fulfill({ response }).catch(() => {});
+    }
+  );
+  return route.then(() => ({ held, release }));
+}
+
+// trackLists counts the GET /marks requests the page sends, and the most
+// that were in flight at once.
+function trackLists(page, gm) {
+  const lists = { sent: 0, inFlight: 0, maxInFlight: 0 };
+  const isList = (r) => r.method() === "GET" && r.url().startsWith(`${gm.base}/marks?`);
+  page.on("request", (r) => {
+    if (!isList(r)) return;
+    lists.sent++;
+    lists.inFlight++;
+    lists.maxInFlight = Math.max(lists.maxInFlight, lists.inFlight);
+  });
+  const done = (r) => isList(r) && lists.inFlight--;
+  page.on("requestfinished", done);
+  page.on("requestfailed", done);
+  return lists;
+}
+
+// holdNextList reads the server's answer to the next GET /marks at once but
+// holds it back until release is called. held resolves once it is held.
+function holdNextList(page, gm) {
+  let release;
+  let onHeld;
+  const released = new Promise((resolve) => (release = resolve));
+  const held = new Promise((resolve) => (onHeld = resolve));
+  let holding = false;
+  const route = page.route(
+    (url) => url.href.startsWith(`${gm.base}/marks?`),
+    async (r) => {
+      if (r.request().method() !== "GET" || holding) return r.continue();
+      holding = true;
+      const response = await r.fetch();
+      onHeld();
+      await released;
+      await r.fulfill({ response }).catch(() => {});
+    }
+  );
+  return route.then(() => ({ held, release }));
+}
+
+// writePreview writes preview-<k>.json into a mark's folder, as an agent's
+// proposal would be stored.
+function writePreview(gm, id, k, order, summary) {
+  const folder = path.join(gm.dataDir, "marks", id);
+  fs.mkdirSync(folder, { recursive: true });
+  const preview = { schema_version: 1, number: k, order, created_at: "2026-12-23T10:00:00Z", summary, css: "", script: "" };
+  fs.writeFileSync(path.join(folder, `preview-${k}.json`), JSON.stringify(preview));
+}
+
+test.describe("saved-mark menu", () => {
+  test("the menu lists the agent's proposals by number, as text", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    writePreview(gm, "M-1", 2, 5, "Make it <b>red</b>");
+    writePreview(gm, "M-1", 1, 3, "Make the Choose Pro button green");
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await openMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText([
+      "1. Make the Choose Pro button green",
+      "2. Make it <b>red</b>"
+    ]);
+    expect(await panel(page).locator("b").count()).toBe(0);
+    await expect(panel(page)).toContainText("No voice notes");
+  });
+
+  test("a reload sent before a voice note upload does not hide the new note", async ({ page, gm }) => {
+    await trackMedia(page);
+    const hold = await holdReloadAfterSave(page, gm);
+    await savedMark(page, gm);
+    await hold.held;
+    await openMenu(page);
+    await recordInMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), hold.release()]);
+    await page.waitForTimeout(200);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+    expect(await overlayState(page)).toBe("menu");
+  });
+
+  test("a reload sent before a delete does not bring the mark back", async ({ page, gm }) => {
+    const hold = await holdReloadAfterSave(page, gm);
+    await savedMark(page, gm);
+    await hold.held;
+    await openMenu(page);
+    await bin(page).click();
+    await bin(page).click();
+    await waitIdle(page);
+    await expect(badges(page)).toHaveCount(0);
+    expect(gm.marks()).toEqual([]);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), hold.release()]);
+    await page.waitForTimeout(200);
+    await expect(badges(page)).toHaveCount(0);
+  });
+
+  test("a badge click opens the menu and the page does not see it", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await openMenu(page);
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+    await expect(panel(page)).toBeVisible();
+    await expect(panel(page).locator(".gmark-title")).toHaveText("M-1");
+    await expect(panel(page)).toContainText("No voice notes");
+    await expect(panel(page)).toContainText("No previews");
+    await expect(button(page)).toBeHidden();
+
+    // The page stays usable outside the panel.
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+    expect(await overlayState(page)).toBe("menu");
+
+    await closeButton(page).click();
+    await waitIdle(page);
+    await expect(panel(page)).toBeHidden();
+    await expect(button(page)).toBeVisible();
+  });
+
+  test("the badge has a 32-pixel tap area and keeps its visible size", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    const hit = await badges(page).boundingBox();
+    const shown = await page.locator(".gmark-badge-label").boundingBox();
+    expect(hit.width).toBeGreaterThanOrEqual(32);
+    expect(hit.height).toBeGreaterThanOrEqual(32);
+    // The visible badge sits on the target's top-left corner.
+    expect(shown).toMatchObject({ x: 40, y: 40, height: 18 });
+    expect(await page.locator(".gmark-badge-label").evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(RED);
+    // A click on the edge of the tap area, off the visible badge, still opens the menu.
+    await page.mouse.click(hit.x + 1, hit.y + 1);
+    await expect.poll(() => overlayState(page)).toBe("menu");
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+  });
+
+  test("drawing over a badge while armed makes a draft, not a menu", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await arm(page);
+    const badge = await badges(page).boundingBox();
+    await mouseDrag(page, { x: badge.x + 10, y: badge.y + 10 }, { x: 250, y: 150 });
+    await waitDraft(page);
+    await expect(panel(page)).toBeHidden();
+    await button(page).click();
+    const saved = await waitForMarks(gm, 2);
+    expect(saved[1].kind).toBe("box");
+  });
+
+  test("the menu opens away from the badge", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    const height = page.viewportSize().height;
+    await openMenu(page);
+    let box = await panel(page).boundingBox();
+    expect(box.y + box.height).toBe(height - 8);
+    expect(box.x).toBe(8);
+    expect(box.width).toBe(page.viewportSize().width - 16);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+
+    await arm(page);
+    await mouseDrag(page, { x: 600, y: height - 100 }, { x: 700, y: height - 40 });
+    await confirm(page);
+    await waitForMarks(gm, 2);
+    await waitIdle(page);
+    await openMenu(page, false, 1);
+    await expect(panel(page).locator(".gmark-title")).toHaveText("M-2");
+    box = await panel(page).boundingBox();
+    expect(box.y).toBe(8);
+
+    // The badge's current position counts, not the stored one.
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    await page.evaluate(() => (document.getElementById("target").style.top = "500px"));
+    await page.waitForTimeout(400);
+    await openMenu(page, false, 0);
+    expect((await panel(page).boundingBox()).y).toBe(8);
+  });
+
+  test("close and Escape close the menu, and the page does not see Escape", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await openMenu(page);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    await openMenu(page);
+    await closeButton(page).click();
+    await waitIdle(page);
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+    // Escape in idle reaches the page again.
+    await page.keyboard.press("Escape");
+    expect(await page.evaluate(() => window.pageEvents)).toEqual(["keydown:Escape"]);
+  });
+
+  test("record uploads a voice note and the list updates", async ({ page, gm }) => {
+    await trackMedia(page);
+    await savedMark(page, gm);
+    await openMenu(page);
+    const uploads = [];
+    page.on("request", (r) => r.method() === "POST" && r.url() === `${gm.base}/marks/M-1/voice` && uploads.push(r));
+
+    await menuRecord(page).click();
+    await expect.poll(() => overlayState(page)).toBe("menu-recording");
+    for (const el of [bin(page), closeButton(page)]) {
+      expect(await el.evaluate((e) => getComputedStyle(e).opacity)).toBe("0.5");
+    }
+    await closeButton(page).click();
+    await bin(page).click();
+    await page.keyboard.press("Escape");
+    expect(await overlayState(page)).toBe("menu-recording");
+    await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
+    await page.waitForTimeout(300);
+    await menuRecord(page).click();
+
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+    await expect.poll(() => overlayState(page)).toBe("menu");
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].headers()["content-type"]).toBe("audio/webm");
+    expect(await uploads[0].headerValue("x-gmark-token")).toBe(gm.token);
+    expect(await trackStates(page)).toEqual(["ended"]);
+
+    await recordInMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1", "Voice note 2"]);
+    expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm", "voice-2.webm"]);
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+  });
+
+  test("play fetches the note with the token and plays it outside the page", async ({ page, gm }) => {
+    await trackMedia(page);
+    // Records what is played; the real element still loads the audio.
+    await page.addInitScript(() => {
+      window.gmPlayed = [];
+      window.gmPaused = 0;
+      HTMLMediaElement.prototype.play = function () {
+        window.gmPlayed.push(this.src);
+        return Promise.resolve();
+      };
+      HTMLMediaElement.prototype.pause = function () {
+        window.gmPaused++;
+      };
+    });
+    await savedMark(page, gm);
+    await openMenu(page);
+    await recordInMenu(page);
+    await expect(plays(page)).toHaveCount(1);
+    await expect(plays(page)).toHaveText("\u25b6");
+
+    const [res] = await Promise.all([
+      page.waitForResponse((r) => r.url() === `${gm.base}/marks/M-1/voice/1` && r.request().method() === "GET"),
+      plays(page).click()
+    ]);
+    expect(res.status()).toBe(200);
+    expect(res.headers()["content-type"]).toBe("audio/webm");
+    expect(await res.request().headerValue("x-gmark-token")).toBe(gm.token);
+    await expect.poll(() => page.evaluate(() => window.gmPlayed.length)).toBe(1);
+    expect(await page.evaluate(() => window.gmPlayed[0])).toMatch(/^blob:/);
+    await expect(plays(page)).toHaveText("\u25a0");
+    expect(await page.evaluate(() => document.querySelectorAll("audio").length)).toBe(0);
+
+    await plays(page).click();
+    await expect(plays(page)).toHaveText("\u25b6");
+    expect(await page.evaluate(() => window.gmPaused)).toBe(1);
+
+    // Closing the menu stops a note that is playing.
+    await plays(page).click();
+    await expect(plays(page)).toHaveText("\u25a0");
+    await expect.poll(() => page.evaluate(() => window.gmPlayed.length)).toBe(2);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    expect(await page.evaluate(() => window.gmPaused)).toBe(2);
+  });
+
+  test("a 413 on upload shows 'voice note not saved'", async ({ page, gm }) => {
+    await trackMedia(page);
+    await page.route(`${gm.base}/marks/M-1/voice`, (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      return route.fulfill({
+        status: 413,
+        contentType: "application/json",
+        headers: { "Access-Control-Allow-Origin": gm.origin },
+        body: '{"error":"voice note is larger than 50 MiB"}'
+      });
+    });
+    await savedMark(page, gm);
+    await openMenu(page);
+    await recordInMenu(page);
+    await expect(message(page)).toHaveText("voice note not saved");
+    await expect.poll(() => overlayState(page)).toBe("menu");
+    await expect(panel(page)).toContainText("No voice notes");
+    expect(gm.voiceFiles("M-1")).toEqual([]);
+  });
+
+  test("a voice note for a mark deleted meanwhile removes the mark and closes the menu", async ({ page, gm }) => {
+    await trackMedia(page);
+    await savedMark(page, gm);
+    await openMenu(page);
+    await menuRecord(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
+    gm.deleteMark("M-1");
+    await menuRecord(page).click();
+    await waitIdle(page);
+    await expect(badges(page)).toHaveCount(0);
+    await expect(panel(page)).toBeHidden();
+  });
+
+  test("the bin needs two taps, and the mark is gone after a reload too", async ({ page, gm }) => {
+    await trackMedia(page);
+    await savedMark(page, gm);
+    await openMenu(page);
+    await recordInMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+
+    await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
+    expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 44, height: 44 });
+    await bin(page).click();
+    await expect(bin(page)).toHaveText("delete M-1?");
+    await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
+    expect(await bin(page).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(RED);
+    const sure = await binLook(page);
+    expect(sure.icon).toBe(false);
+    expect(sure.width).toBeGreaterThan(44);
+    // Any other tap takes the first one back.
+    await panel(page).locator(".gmark-title").click();
+    await expect(bin(page)).not.toHaveText("delete M-1?");
+    expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 44, height: 44 });
+    await bin(page).click();
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await expect(bin(page)).not.toHaveText("delete M-1?");
+    expect(gm.marks()).toHaveLength(1);
+
+    const deletes = [];
+    page.on("request", (r) => r.method() === "DELETE" && deletes.push(r));
+    await bin(page).click();
+    await bin(page).click();
+    await waitIdle(page);
+    await expect(badges(page)).toHaveCount(0);
+    expect(deletes.map((r) => r.url())).toEqual([`${gm.base}/marks/M-1`]);
+    expect(await deletes[0].headerValue("x-gmark-token")).toBe(gm.token);
+    expect(gm.marks()).toEqual([]);
+    expect(gm.entries()).toEqual([".highest"]);
+
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await expect(button(page)).toBeVisible();
+    await expect(badges(page)).toHaveCount(0);
+  });
+
+  test.describe("unconfirmed results", () => {
+    test("a voice note upload that took effect shows the new note", async ({ page, gm }) => {
+      await trackMedia(page);
+      await fail500(page, gm, "/marks/M-1/voice", "POST", true);
+      await savedMark(page, gm);
+      await openMenu(page);
+      await Promise.all([page.waitForResponse(isMarksList(gm)), recordInMenu(page)]);
+      await expect(message(page)).toHaveText(VOICE_NOT_CONFIRMED);
+      await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+      expect(await overlayState(page)).toBe("menu");
+      expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    });
+
+    test("a voice note upload that did not take effect leaves the list unchanged", async ({ page, gm }) => {
+      await trackMedia(page);
+      await fail500(page, gm, "/marks/M-1/voice", "POST", false);
+      await savedMark(page, gm);
+      await openMenu(page);
+      await Promise.all([page.waitForResponse(isMarksList(gm)), recordInMenu(page)]);
+      await expect(message(page)).toHaveText(VOICE_NOT_CONFIRMED);
+      await expect(panel(page)).toContainText("No voice notes");
+      expect(await overlayState(page)).toBe("menu");
+      expect(gm.voiceFiles("M-1")).toEqual([]);
+    });
+
+    test("a delete that took effect removes the mark and closes the menu", async ({ page, gm }) => {
+      await fail500(page, gm, "/marks/M-1", "DELETE", true);
+      await savedMark(page, gm);
+      await openMenu(page);
+      await bin(page).click();
+      await Promise.all([page.waitForResponse(isMarksList(gm)), bin(page).click()]);
+      await expect(message(page)).toHaveText("delete not confirmed");
+      await waitIdle(page);
+      await expect(badges(page)).toHaveCount(0);
+      expect(gm.marks()).toEqual([]);
+    });
+
+    test("a delete that did not take effect keeps the menu open", async ({ page, gm }) => {
+      await fail500(page, gm, "/marks/M-1", "DELETE", false);
+      await savedMark(page, gm);
+      await openMenu(page);
+      await bin(page).click();
+      await Promise.all([page.waitForResponse(isMarksList(gm)), bin(page).click()]);
+      await expect(message(page)).toHaveText("delete not confirmed");
+      expect(await overlayState(page)).toBe("menu");
+      await expect(panel(page).locator(".gmark-title")).toHaveText("M-1");
+      await expect(badges(page)).toHaveText(["1"]);
+      await expect(bin(page)).not.toHaveText("delete M-1?");
+      expect(gm.marks()).toHaveLength(1);
+    });
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("tap the badge, record a note, and delete the mark", async ({ page, gm }) => {
+      await trackMedia(page);
+      await savedMark(page, gm, true);
+      await openMenu(page, true);
+      expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+      const box = await panel(page).boundingBox();
+      expect(box.y + box.height).toBe(915 - 8);
+
+      await recordInMenu(page, 300, true);
+      await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+      expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+
+      await bin(page).tap();
+      await bin(page).tap();
+      await waitIdle(page);
+      await expect(badges(page)).toHaveCount(0);
+      expect(gm.marks()).toEqual([]);
+      expect(gm.entries()).toEqual([".highest"]);
+      expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+    });
+
+    test("the menu buttons are 44 x 44 circles and the bin icon ignores page styles", async ({ page, gm }) => {
+      await savedMark(page, gm, true);
+      await page.addStyleTag({
+        content: "svg, path { display: none !important; stroke: lime !important; fill: red !important; }" +
+          " button { padding: 0 30px !important; }"
+      });
+      await openMenu(page, true);
+      const looks = await page.evaluate(() => {
+        const root = document.querySelector("gmark-overlay").shadowRoot;
+        return [".gmark-mrecord", ".gmark-bin", ".gmark-close"].map((sel) => {
+          const el = root.querySelector(sel);
+          const r = el.getBoundingClientRect();
+          return { width: r.width, height: r.height, radius: getComputedStyle(el).borderTopLeftRadius };
+        });
+      });
+      expect(looks).toEqual(Array(3).fill({ width: 44, height: 44, radius: "22px" }));
+      await expect(closeButton(page)).toHaveText("\u00d7");
+
+      const icon = await bin(page).evaluate((el) => {
+        const svg = el.querySelector("svg");
+        const s = getComputedStyle(svg);
+        const r = svg.getBoundingClientRect();
+        return { display: s.display, stroke: s.stroke, fill: s.fill, width: r.width, height: r.height, text: el.textContent };
+      });
+      expect(icon).toEqual({ display: "block", stroke: "rgb(28, 28, 28)", fill: "none", width: 22, height: 22, text: "" });
+
+      await bin(page).tap();
+      await expect(bin(page)).toHaveText("delete M-1?");
+      await panel(page).locator(".gmark-title").tap();
+      await expect(bin(page).locator("svg")).toHaveCount(1);
+      expect(await binLook(page)).toMatchObject({ width: 44, height: 44 });
+      expect(gm.marks()).toHaveLength(1);
+    });
+
+    test("taps elsewhere on a mark still reach the page", async ({ page, gm }) => {
+      await savedMark(page, gm, true);
+      const c = await center(page, "#target");
+      await page.touchscreen.tap(c.x, c.y);
+      expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+      expect(await overlayState(page)).toBe("idle");
+    });
+  });
+
+  test.describe("without a required token", () => {
+    test.use({ gmConfig: { require_token: false } });
+
+    test("the menu records, plays, and deletes without a token", async ({ page, gm }) => {
+      await trackMedia(page);
+      const requests = [];
+      page.on("request", (r) => r.url().startsWith(`${gm.base}/marks/`) && r.method() !== "OPTIONS" && requests.push(r));
+      await page.addInitScript(() => {
+        HTMLMediaElement.prototype.play = () => Promise.resolve();
+      });
+      await open(page, gm, "index.html", "");
+      await arm(page);
+      await page.mouse.click(...Object.values(await center(page, "#target")));
+      await confirm(page);
+      await waitForMarks(gm, 1);
+      await waitIdle(page);
+      await openMenu(page);
+      await recordInMenu(page);
+      await expect(plays(page)).toHaveCount(1);
+      await plays(page).click();
+      await expect(plays(page)).toHaveText("\u25a0");
+      await bin(page).click();
+      await bin(page).click();
+      await waitIdle(page);
+      expect(gm.marks()).toEqual([]);
+      await expect.poll(() => requests.map((r) => r.method())).toEqual(["POST", "GET", "DELETE"]);
+      for (const r of requests) expect(await r.headerValue("x-gmark-token")).toBeNull();
+    });
   });
 });
 
@@ -443,12 +1860,14 @@ test("requests carry X-Gmark-Token and never put the token in a URL", async ({ p
   await open(page, gm);
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
+  await confirm(page);
   await waitForMarks(gm, 1);
   await waitIdle(page);
 
-  // The load, the save, and the reload after saving.
+  // The load, the save, and the reload after saving, plus any polls.
   const toMarks = () => requests.filter((r) => r.url().startsWith(`${gm.base}/marks`) && r.method() !== "OPTIONS");
-  await expect.poll(() => toMarks().map((r) => r.method()).sort()).toEqual(["GET", "GET", "POST"]);
+  await expect.poll(() => toMarks().filter((r) => r.method() === "GET").length).toBeGreaterThanOrEqual(2);
+  expect(toMarks().filter((r) => r.method() !== "GET").map((r) => r.method())).toEqual(["POST"]);
   for (const r of toMarks()) {
     expect(await r.headerValue("x-gmark-token")).toBe(gm.token);
   }
@@ -460,9 +1879,12 @@ test("requests carry X-Gmark-Token and never put the token in a URL", async ({ p
 
 test("a 401 turns the overlay off and clears the stored token", async ({ page, gm }) => {
   await open(page, gm);
+  // No poll can meet the 401 before the save does.
+  await setVisible(page, false);
   gm.rotate();
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
+  await confirm(page);
   await expect(page.locator("gmark-overlay")).toHaveCount(0);
   expect(await storedToken(page)).toBeNull();
   expect(gm.marks()).toEqual([]);
@@ -489,6 +1911,7 @@ test("a late 401 in one tab does not clear a newer token from another tab", asyn
 
   await arm(a);
   await a.mouse.click(...Object.values(await center(a, "#target")));
+  await confirm(a);
   // Tab A switches to the newer stored token instead of turning off.
   await waitIdle(a);
   expect(await storedToken(a)).toBe(newToken);
@@ -497,6 +1920,7 @@ test("a late 401 in one tab does not clear a newer token from another tab", asyn
 
   await arm(a);
   await a.mouse.click(...Object.values(await center(a, "#target")));
+  await confirm(a);
   await waitForMarks(gm, 1);
   await waitIdle(a);
   await expect(badges(a)).toHaveText(["1"]);
@@ -536,41 +1960,16 @@ test("a stale 401 for a replaced token in the same tab is ignored", async ({ pag
   await expect(button(page)).toBeVisible();
 });
 
-test("a failed save shows a message and returns to idle", async ({ page, gm }) => {
-  let status = 400;
-  await page.route(`${gm.base}/marks`, (route) => {
-    if (route.request().method() !== "POST") return route.continue();
-    return route.fulfill({
-      status,
-      contentType: "application/json",
-      headers: { "Access-Control-Allow-Origin": gm.origin },
-      body: '{"error":"nope"}'
-    });
-  });
-  await open(page, gm);
-  const c = await center(page, "#target");
-
-  await arm(page);
-  await page.mouse.click(c.x, c.y);
-  await waitIdle(page);
-  await expect(message(page)).toHaveText("mark not saved");
-
-  status = 500;
-  await arm(page);
-  await page.mouse.click(c.x, c.y);
-  await waitIdle(page);
-  await expect(message(page)).toHaveText("save not confirmed; reload to check");
-  await expect(page.locator("gmark-overlay")).toHaveCount(1);
-});
-
 test("a deleted mark disappears after reload", async ({ page, gm }) => {
   await open(page, gm);
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
+  await confirm(page);
   await waitForMarks(gm, 1);
   await waitIdle(page);
   await arm(page);
   await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+  await confirm(page);
   await waitForMarks(gm, 2);
   await waitIdle(page);
   await expect(badges(page)).toHaveText(["1", "2"]);
@@ -588,6 +1987,7 @@ test("marks saved on a page with a fragment are shown on the page without it", a
   await page.evaluate(() => (location.hash = "#faq"));
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
+  await confirm(page);
   const [m] = await waitForMarks(gm, 1);
   expect(m.url).toBe(`${gm.origin}/index.html`);
 });
@@ -606,12 +2006,15 @@ test.describe("without a required token", () => {
 
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(m.element.selector).toBe("#target");
     await waitIdle(page);
     await expect(badges(page)).toHaveText(["1"]);
 
-    await expect.poll(() => requests.map((r) => r.method()).sort()).toEqual(["GET", "GET", "POST"]);
+    // The load, the save, and the reload after saving, plus any polls.
+    await expect.poll(() => requests.filter((r) => r.method() === "GET").length).toBeGreaterThanOrEqual(2);
+    expect(requests.filter((r) => r.method() !== "GET").map((r) => r.method())).toEqual(["POST"]);
     for (const r of requests) {
       expect(await r.headerValue("x-gmark-token")).toBeNull();
     }
@@ -625,6 +2028,7 @@ test.describe("without a required token", () => {
     await open(page, gm, "index.html", "");
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(page.locator("gmark-overlay")).toHaveCount(1);
@@ -645,9 +2049,589 @@ test.describe("without a required token", () => {
       await arm(page, true);
       const c = await center(page, "#target");
       await page.touchscreen.tap(c.x, c.y);
+      await confirm(page, true);
       const [m] = await waitForMarks(gm, 1);
       expect(m.element.selector).toBe("#target");
       expect(await page.evaluate(() => window.targetClicks)).toBe(0);
+    });
+  });
+});
+
+// --- agent previews and polling (0002 spec §6.3, §6.7, §6.8, §6.9) ---
+
+const GREEN = "rgb(0, 128, 0)";
+const PREVIEW_RED = "rgb(255, 0, 0)";
+
+const targetBackground = (page) =>
+  page.evaluate(() => getComputedStyle(document.getElementById("target")).backgroundColor);
+
+// previewStyles returns the data-gmark-preview names of the preview <style>
+// elements in the document, in document order.
+const previewStyles = (page) =>
+  page.evaluate(() =>
+    Array.from(document.querySelectorAll("style[data-gmark-preview]")).map((s) => s.getAttribute("data-gmark-preview"))
+  );
+
+// propose stores a proposal through MCP, as an agent would.
+function propose(gm, id, summary, { css = "", script = "" } = {}) {
+  return JSON.parse(gm.mcp("propose_preview", { id, summary, css, script }));
+}
+
+// twoMarks saves M-1 on #target and M-2 as a box over #area.
+async function twoMarks(page, gm) {
+  await savedMark(page, gm);
+  await arm(page);
+  await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+  await confirm(page);
+  await waitForMarks(gm, 2);
+  await waitIdle(page);
+  await expect(badges(page)).toHaveText(["1", "2"]);
+}
+
+test.describe("agent previews", () => {
+  test("a preview proposed while the page is open appears within 3 seconds, without a reload", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await page.evaluate(() => (window.sameLoad = true));
+    await openMenu(page);
+    await expect(panel(page)).toContainText("No previews");
+
+    const p = propose(gm, "M-1", "Make the Choose Pro button green", { css: "#target { background: green; }" });
+    expect(p).toMatchObject({ schema_version: 1, number: 1, order: 1 });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+    expect(await previewStyles(page)).toEqual(["M-1/1"]);
+    const style = await page.evaluate(() => {
+      const s = document.querySelector("style[data-gmark-preview]");
+      return { inHead: s.parentNode === document.head, last: document.head.lastElementChild === s, css: s.textContent };
+    });
+    expect(style).toEqual({ inHead: true, last: true, css: "#target { background: green; }" });
+    expect(await page.evaluate(() => window.sameLoad)).toBe(true);
+
+    // The open menu lists the new proposal.
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["1. Make the Choose Pro button green"]);
+    expect(await overlayState(page)).toBe("menu");
+  });
+
+  test("after a reload all previews are reapplied in order, each once", async ({ page, gm }) => {
+    await twoMarks(page, gm);
+    const run = (name) => `window.gmRuns = (window.gmRuns || []).concat(${JSON.stringify(name)});`;
+    propose(gm, "M-2", "a", { css: "#target { background: green; }", script: run("M-2/1") });
+    propose(gm, "M-1", "b", { script: run("M-1/1") });
+    propose(gm, "M-2", "c", { css: "#target { color: red; }" });
+
+    const check = async () => {
+      await expect.poll(() => page.evaluate(() => window.gmRuns)).toEqual(["M-2/1", "M-1/1"]);
+      await expect.poll(() => previewStyles(page)).toEqual(["M-2/1", "M-2/2"]);
+      // Later polls apply nothing again.
+      await page.waitForTimeout(2500);
+      expect(await page.evaluate(() => window.gmRuns)).toEqual(["M-2/1", "M-1/1"]);
+      expect(await previewStyles(page)).toEqual(["M-2/1", "M-2/2"]);
+      expect(await targetBackground(page)).toBe(GREEN);
+    };
+    await check();
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await check();
+  });
+
+  for (const kind of ["css", "script"]) {
+    test(`conflicting ${kind} proposals on different marks look the same live and after a reload`, async ({ page, gm }) => {
+      await twoMarks(page, gm);
+      const change = (colour) =>
+        kind === "css"
+          ? { css: `#target { background: ${colour}; }` }
+          : { script: `document.getElementById("target").style.background = "${colour}";` };
+      propose(gm, "M-2", "Make it green", change("green"));
+      await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+      propose(gm, "M-1", "Make it red", change("red"));
+      await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(PREVIEW_RED);
+      await page.waitForTimeout(2500);
+      expect(await targetBackground(page)).toBe(PREVIEW_RED);
+
+      // After a reload both come in one reply, and order wins over mark number.
+      await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+      await expect.poll(() => targetBackground(page)).toBe(PREVIEW_RED);
+      await page.waitForTimeout(500);
+      expect(await targetBackground(page)).toBe(PREVIEW_RED);
+    });
+  }
+
+  test("deleting the mark from its menu removes its CSS previews at once", async ({ page, gm }) => {
+    await twoMarks(page, gm);
+    const before = await targetBackground(page);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    propose(gm, "M-2", "red text", { css: "#target { color: red; }" });
+    await expect.poll(() => previewStyles(page)).toEqual(["M-1/1", "M-2/1"]);
+    await expect.poll(() => targetBackground(page)).toBe(GREEN);
+
+    await openMenu(page, false, 0);
+    await bin(page).click();
+    await bin(page).click();
+    await waitIdle(page);
+    expect(await previewStyles(page)).toEqual(["M-2/1"]);
+    expect(await targetBackground(page)).toBe(before);
+    await expect(message(page)).toBeHidden();
+    await expect(badges(page)).toHaveText(["2"]);
+  });
+
+  test("a script preview asks for a reload when its mark is deleted", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "Rename the button", { script: 'document.getElementById("target").textContent = "Go Pro";' });
+    await expect(page.locator("#target")).toHaveText("Go Pro");
+
+    gm.mcp("delete_mark", { id: "M-1" });
+    await expect(message(page)).toHaveText("reload to remove the preview of M-1");
+    await expect(badges(page)).toHaveCount(0);
+    // gmark never reloads the page by itself.
+    await expect(page.locator("#target")).toHaveText("Go Pro");
+  });
+
+  test("a failing script shows a message, and the overlay keeps working", async ({ page, gm }) => {
+    const warnings = [];
+    page.on("console", (m) => m.type() === "warning" && warnings.push(m.text()));
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    propose(gm, "M-1", "broken", { script: "throw new Error('boom')" });
+    await expect(message(page)).toHaveText("preview M-1/2 failed");
+    expect(warnings.some((w) => w.startsWith("gmark: preview M-1/2 failed"))).toBe(true);
+    expect(await targetBackground(page)).toBe(GREEN);
+
+    await arm(page);
+    await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    await confirm(page);
+    await waitForMarks(gm, 2);
+    await waitIdle(page);
+    await expect(badges(page)).toHaveText(["1", "2"]);
+  });
+});
+
+test.describe("polling", () => {
+  test("polls every 2 seconds while visible, and stops while the page is hidden", async ({ page, gm }) => {
+    const lists = [];
+    page.on("request", (r) => r.method() === "GET" && r.url().startsWith(`${gm.base}/marks?`) && lists.push(r));
+    await open(page, gm);
+    await page.waitForTimeout(4500);
+    expect(lists.length).toBeGreaterThanOrEqual(3); // the load and two polls
+
+    await setVisible(page, false);
+    await page.waitForTimeout(300); // a poll already sent may still finish
+    const hidden = lists.length;
+    await page.waitForTimeout(4500);
+    expect(lists.length).toBe(hidden);
+
+    // Showing the page polls at once.
+    await setVisible(page, true);
+    await expect.poll(() => lists.length, { timeout: 1000 }).toBeGreaterThan(hidden);
+  });
+
+  test("a slow first load is not overtaken by polls, and its previews apply", async ({ context, gm }) => {
+    await savedMark(await context.newPage(), gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    const page = await context.newPage();
+    const lists = trackLists(page, gm);
+    const hold = await holdNextList(page, gm);
+    await page.goto(gm.url("index.html", gm.token));
+    await hold.held;
+    await page.waitForTimeout(4500); // two poll intervals
+    expect(lists.sent).toBe(1);
+    hold.release();
+    await expect.poll(() => targetBackground(page)).toBe(GREEN);
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(lists.maxInFlight).toBe(1);
+  });
+
+  test("a load answered after client-side navigation does not apply the old page's previews", async ({ context, gm }) => {
+    await savedMark(await context.newPage(), gm);
+    propose(gm, "M-1", "green", {
+      css: "#target { background: green; }",
+      script: "window.gmRuns = (window.gmRuns || 0) + 1;"
+    });
+    const page = await context.newPage();
+    const hold = await holdNextList(page, gm);
+    await page.goto(gm.url("index.html", gm.token));
+    await hold.held;
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    hold.release();
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmRuns)).toBeUndefined();
+    expect(await previewStyles(page)).toEqual([]);
+    await expect(badges(page)).toHaveCount(0);
+
+    // Back on the mark's page, the next poll applies its previews.
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect.poll(() => page.evaluate(() => window.gmRuns), { timeout: 3000 }).toBe(1);
+    expect(await previewStyles(page)).toEqual(["M-1/1"]);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+
+  test("previews hide on another page and come back in order on return, without a reload", async ({ page, gm }) => {
+    await twoMarks(page, gm);
+    propose(gm, "M-2", "green", {
+      css: "#target { background: green; }",
+      script: "window.gmRuns = (window.gmRuns || 0) + 1;"
+    });
+    propose(gm, "M-1", "red", { css: "#target { background: red; }" });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(PREVIEW_RED);
+    expect(await previewStyles(page)).toEqual(["M-2/1", "M-1/1"]);
+    await page.evaluate(() => (window.sameLoad = true));
+
+    // Page B: a poll for B hides A's marks and previews without deleting them.
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual([]);
+    await expect(badges(page)).toHaveCount(0);
+    await page.waitForTimeout(2500);
+    await expect(message(page)).toBeHidden();
+
+    // Back on A, the styles return in proposal order and scripts do not rerun.
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-2/1", "M-1/1"]);
+    expect(await targetBackground(page)).toBe(PREVIEW_RED);
+    await expect(badges(page)).toHaveText(["1", "2"]);
+    expect(await page.evaluate(() => [window.gmRuns, window.sameLoad])).toEqual([1, true]);
+
+    // The previews are still removed when their mark is deleted.
+    gm.mcp("delete_mark", { id: "M-1" });
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-2/1"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+  });
+
+  test("a style removed by a later proposal's script stays removed through polls and navigation", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+    propose(gm, "M-1", "undo green", {
+      script:
+        'window.gmRuns = (window.gmRuns || 0) + 1; document.querySelector(\'style[data-gmark-preview="M-1/1"]\').remove();'
+    });
+    await expect.poll(() => page.evaluate(() => window.gmRuns), { timeout: 3000 }).toBe(1);
+    expect(await previewStyles(page)).toEqual([]);
+    expect(await targetBackground(page)).toBe(WHITE);
+
+    // Later polls on the same page keep the script's change.
+    await page.waitForTimeout(4500);
+    expect(await previewStyles(page)).toEqual([]);
+    expect(await targetBackground(page)).toBe(WHITE);
+
+    // So does a trip to another page and back.
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    await page.waitForTimeout(2500);
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect(badges(page)).toHaveText(["1"], { timeout: 3000 });
+    await page.waitForTimeout(2500);
+    expect(await previewStyles(page)).toEqual([]);
+    expect(await targetBackground(page)).toBe(WHITE);
+    expect(await page.evaluate(() => window.gmRuns)).toBe(1);
+  });
+
+  for (const failure of ["a 500", "a network error"]) {
+    test(`previews and marks leave with the page even when the next page's marks fail to load with ${failure}`, async ({ page, gm }) => {
+      await twoMarks(page, gm);
+      propose(gm, "M-2", "green", {
+        css: "#target { background: green; }",
+        script: "window.gmRuns = (window.gmRuns || 0) + 1;"
+      });
+      propose(gm, "M-1", "red", { css: "#target { background: red; }" });
+      await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(PREVIEW_RED);
+
+      let failing = true;
+      await page.route(
+        (url) => url.href.startsWith(`${gm.base}/marks?`),
+        (r) => {
+          if (!failing || r.request().method() !== "GET") return r.continue();
+          return failure === "a 500" ? r.fulfill({ status: 500, body: "" }) : r.abort();
+        }
+      );
+      await page.evaluate(() => history.pushState(null, "", "/other.html"));
+      expect(await previewStyles(page)).toEqual([]);
+      expect(await targetBackground(page)).toBe(WHITE);
+      await expect(badges(page)).toHaveCount(0);
+      await page.waitForTimeout(2500);
+      expect(await previewStyles(page)).toEqual([]);
+      await expect(badges(page)).toHaveCount(0);
+
+      // Back on A, once the server answers again, everything returns in
+      // order, and the script does not rerun.
+      failing = false;
+      await page.evaluate(() => history.pushState(null, "", "/index.html"));
+      await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-2/1", "M-1/1"]);
+      expect(await targetBackground(page)).toBe(PREVIEW_RED);
+      await expect(badges(page)).toHaveText(["1", "2"]);
+      expect(await page.evaluate(() => window.gmRuns)).toBe(1);
+    });
+  }
+
+  test("a load for another page answered after returning does not remove the page's previews", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+
+    const hold = await holdNextList(page, gm);
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    await hold.held;
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    hold.release();
+    await page.waitForTimeout(2500);
+    expect(await previewStyles(page)).toEqual(["M-1/1"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+
+  test("a preview script that navigates stops the batch until the page is back", async ({ context, gm }) => {
+    await savedMark(await context.newPage(), gm);
+    propose(gm, "M-1", "leave", {
+      script: 'window.gmFirst = (window.gmFirst || 0) + 1; history.pushState(null, "", "/other.html");'
+    });
+    propose(gm, "M-1", "green", {
+      css: "#target { background: green; }",
+      script: "window.gmSecond = (window.gmSecond || 0) + 1;"
+    });
+    const page = await context.newPage();
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.goto(gm.url("index.html", gm.token))]);
+    await expect.poll(() => page.evaluate(() => window.gmFirst)).toBe(1);
+    expect(await page.evaluate(() => location.pathname)).toBe("/other.html");
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmSecond)).toBeUndefined();
+    expect(await previewStyles(page)).toEqual([]);
+    await expect(badges(page)).toHaveCount(0);
+
+    // Back on A, the second proposal applies once and the first does not rerun.
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect.poll(() => page.evaluate(() => window.gmSecond), { timeout: 3000 }).toBe(1);
+    expect(await previewStyles(page)).toEqual(["M-1/2"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(await page.evaluate(() => window.gmFirst)).toBe(1);
+  });
+
+  test("a 401 for a page left behind does not clear the token or turn the overlay off", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+
+    // Hold the next load for A and answer it with a 401 once the page is on B.
+    let release;
+    let onHeld;
+    const released = new Promise((resolve) => (release = resolve));
+    const held = new Promise((resolve) => (onHeld = resolve));
+    let holding = false;
+    await page.route(
+      (url) => url.href.startsWith(`${gm.base}/marks?`),
+      async (r) => {
+        if (r.request().method() !== "GET" || holding) return r.continue();
+        holding = true;
+        onHeld();
+        await released;
+        await r.fulfill({ status: 401, body: "" }).catch(() => {});
+      }
+    );
+    await held;
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    const late = page.waitForResponse((r) => isMarksList(gm)(r) && r.status() === 401);
+    release();
+    await late;
+    await page.waitForTimeout(2500);
+    expect(await storedToken(page)).toBe(gm.token);
+    await expect(button(page)).toBeVisible();
+
+    // Back on A, the mark and its preview return without a reload.
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-1/1"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+
+  test("a load held across a trip away and back does not apply a preview of a mark deleted meanwhile", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    // Hold the first reply that holds the proposal. Only one load is in
+    // flight at a time, so no other reply can apply it first.
+    let release;
+    let onHeld;
+    const released = new Promise((resolve) => (release = resolve));
+    const held = new Promise((resolve) => (onHeld = resolve));
+    let holding = false;
+    await page.route(
+      (url) => url.href.startsWith(`${gm.base}/marks?`),
+      async (r) => {
+        if (r.request().method() !== "GET") return r.continue();
+        const response = await r.fetch();
+        if (!holding && (await response.text()).includes("gmStale")) {
+          holding = true;
+          onHeld();
+          await released;
+        }
+        await r.fulfill({ response }).catch(() => {});
+      }
+    );
+    propose(gm, "M-1", "stale", {
+      css: "#target { background: green; }",
+      script: "window.gmStale = true;"
+    });
+    await held;
+
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    gm.mcp("delete_mark", { id: "M-1" });
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    release();
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmStale)).toBeUndefined();
+    expect(await previewStyles(page)).toEqual([]);
+    await expect(badges(page)).toHaveCount(0);
+  });
+
+  test("the reload after a save waits for a slow load, then shows the new mark", async ({ page, gm }) => {
+    await open(page, gm);
+    const lists = trackLists(page, gm);
+    const { held, release } = await holdReloadAfterSave(page, gm);
+    await arm(page);
+    const c = await center(page, "#target");
+    await page.mouse.click(c.x, c.y);
+    await confirm(page);
+    await held;
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    const sent = lists.sent;
+    await page.waitForTimeout(4500);
+    expect(lists.sent).toBe(sent);
+    release();
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(lists.maxInFlight).toBe(1);
+  });
+
+  test("a mark deleted through MCP disappears without a reload, with its previews", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => targetBackground(page)).toBe(GREEN);
+    await page.evaluate(() => (window.sameLoad = true));
+
+    gm.mcp("delete_mark", { id: "M-1" });
+    await expect(badges(page)).toHaveCount(0);
+    expect(await previewStyles(page)).toEqual([]);
+    expect(await targetBackground(page)).not.toBe(GREEN);
+    expect(await page.evaluate(() => window.sameLoad)).toBe(true);
+  });
+
+  test("a mark saved elsewhere appears without a reload", async ({ page, context, gm }) => {
+    await open(page, gm);
+    const other = await context.newPage();
+    await savedMark(other, gm);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+});
+
+test.describe("recording interrupted by a poll", () => {
+  test("deleting the mark through MCP while recording in its menu stops the recording and uploads nothing", async ({ page, gm }) => {
+    await trackMedia(page);
+    await savedMark(page, gm);
+    await openMenu(page);
+    const uploads = [];
+    page.on("request", (r) => r.method() === "POST" && r.url().startsWith(`${gm.base}/marks/`) && uploads.push(r));
+    await menuRecord(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+
+    gm.mcp("delete_mark", { id: "M-1" });
+    await waitIdle(page);
+    await expect(panel(page)).toBeHidden();
+    expect(await trackStates(page)).toEqual(["ended"]);
+    await page.waitForTimeout(300);
+    expect(uploads).toHaveLength(0);
+    await expect(badges(page)).toHaveCount(0);
+  });
+
+  test("rotating the token while recording on a draft turns the overlay off at the next poll", async ({ page, gm }) => {
+    await trackMedia(page);
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+
+    gm.rotate();
+    await expect.poll(() => overlayState(page)).toBe("none");
+    expect(await trackStates(page)).toEqual(["ended"]);
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+    expect(gm.entries()).toEqual([]);
+  });
+
+  test("a microphone request answered after the menu's mark was deleted starts no recording", async ({ page, gm }) => {
+    await trackMedia(page, { hold: true });
+    await savedMark(page, gm);
+    await openMenu(page);
+    await menuRecord(page).click();
+    await expect.poll(() => overlayState(page)).toBe("menu-recording");
+
+    gm.mcp("delete_mark", { id: "M-1" });
+    await waitIdle(page);
+    await page.evaluate(() => window.gmRelease());
+    await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
+    await expect.poll(() => trackStates(page)).toEqual(["ended"]);
+    expect(await page.evaluate(() => window.gmRecorders)).toBe(0);
+  });
+
+  test("a microphone request answered after a poll turned the overlay off starts no recording", async ({ page, gm }) => {
+    await trackMedia(page, { hold: true });
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => overlayState(page)).toBe("recording");
+
+    gm.rotate();
+    await expect.poll(() => overlayState(page)).toBe("none");
+    await page.evaluate(() => window.gmRelease());
+    await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
+    await expect.poll(() => trackStates(page)).toEqual(["ended"]);
+    expect(await page.evaluate(() => window.gmRecorders)).toBe(0);
+  });
+});
+
+test.describe("box drag and tap regressions", () => {
+  test("mouse drag shows the live drag outline and saves a box mark", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.move(45, 265);
+    await page.mouse.down();
+    await page.mouse.move(230, 370, { steps: 10 });
+    await expect(page.locator(".gmark-drag")).toBeVisible();
+    expect(await page.locator(".gmark-drag").boundingBox()).toEqual({ x: 45, y: 265, width: 185, height: 105 });
+    await page.mouse.up();
+    await expect(page.locator(".gmark-drag")).toBeHidden();
+    await confirm(page);
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.kind).toBe("box");
+    expect(m.box.rect).toEqual({ x: 45, y: 265, width: 185, height: 105 });
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("touch drag shows the live drag outline and saves a box mark", async ({ page, gm }) => {
+      await open(page, gm);
+      await arm(page, true);
+      const t = await touch(page);
+      await t.start(45, 265);
+      for (let i = 1; i <= 10; i++) {
+        await t.move(45 + ((230 - 45) * i) / 10, 265 + ((370 - 265) * i) / 10);
+      }
+      await expect(page.locator(".gmark-drag")).toBeVisible();
+      expect(await page.locator(".gmark-drag").boundingBox()).toEqual({ x: 45, y: 265, width: 185, height: 105 });
+      await t.end();
+      await expect(page.locator(".gmark-drag")).toBeHidden();
+      await waitDraft(page);
+      await expect(draftOutline(page)).toBeVisible();
+      await page.waitForTimeout(550);
+      await button(page).tap();
+      const [m] = await waitForMarks(gm, 1);
+      expect(m.kind).toBe("box");
+      expect(m.box.rect).toEqual({ x: 45, y: 265, width: 185, height: 105 });
+    });
+
+    test("touch tap produces an element draft and saves an element mark", async ({ page, gm }) => {
+      await open(page, gm);
+      await arm(page, true);
+      const c = await center(page, "#target");
+      await page.touchscreen.tap(c.x, c.y);
+      await waitDraft(page);
+      await expect(draftOutline(page)).toBeVisible();
+      await button(page).tap();
+      const [m] = await waitForMarks(gm, 1);
+      expect(m.kind).toBe("element");
+      expect(m.element.selector).toBe("#target");
     });
   });
 });

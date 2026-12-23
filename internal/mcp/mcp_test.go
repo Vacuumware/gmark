@@ -155,6 +155,63 @@ func TestLastLineWithoutNewline(t *testing.T) {
 	}
 }
 
+func TestHandleMatchesServe(t *testing.T) {
+	s, _ := newServer(t, "http://localhost:3000/pricing")
+	for _, tc := range []struct {
+		msg     string
+		invalid bool
+	}{
+		{`{"jsonrpc":"2.0","id":1,"method":"ping"}`, false},
+		{`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_mark","arguments":{"id":"M-1"}}}`, false},
+		{`{"jsonrpc":"2.0","id":3,"method":"nope"}`, false},
+		{`{"jsonrpc":"1.0","id":4,"method":"ping"}`, true},
+		{`[{"jsonrpc":"2.0","id":5,"method":"ping"}]`, true},
+		{`{}`, true},
+		{`{"jsonrpc":"2.0"}`, true},
+		{`{"method":"notifications/initialized"}`, true},
+		{`{"jsonrpc":"2.0","id":7}`, true},
+		{`{"jsonrpc":"2.0","result":{}}`, true},
+		{`{"jsonrpc":"2.0","id":7,"result":{},"error":{"code":1,"message":"x"}}`, true},
+		{`{oops`, true},
+		{``, true},
+		{"  \n", true},
+	} {
+		reply, invalid, err := s.Handle([]byte(tc.msg))
+		if err != nil {
+			t.Fatalf("%q: %v", tc.msg, err)
+		}
+		if invalid != tc.invalid {
+			t.Errorf("%q: invalid %v, want %v", tc.msg, invalid, tc.invalid)
+		}
+		if strings.TrimSpace(tc.msg) == "" {
+			continue // stdio skips blank lines
+		}
+		var out strings.Builder
+		if err := s.Serve(strings.NewReader(tc.msg+"\n"), &out); err != nil {
+			t.Fatal(err)
+		}
+		if string(reply)+"\n" != out.String() {
+			t.Errorf("%q: Handle %q, Serve %q", tc.msg, reply, out.String())
+		}
+	}
+	for _, msg := range []string{
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":9,"result":{}}`,
+	} {
+		if reply, invalid, err := s.Handle([]byte(msg)); reply != nil || invalid || err != nil {
+			t.Errorf("%q: got %q, %v, %v; want no reply", msg, reply, invalid, err)
+		}
+	}
+}
+
+func TestSupportedVersion(t *testing.T) {
+	for v, want := range map[string]bool{"2025-06-18": true, "2024-11-05": true, "2025-03-26": false, "": false} {
+		if SupportedVersion(v) != want {
+			t.Errorf("SupportedVersion(%q) = %v, want %v", v, !want, want)
+		}
+	}
+}
+
 func TestToolsList(t *testing.T) {
 	s, _ := newServer(t)
 	r := one(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
@@ -167,8 +224,19 @@ func TestToolsList(t *testing.T) {
 		}
 		schemas[tool["name"].(string)] = tool["inputSchema"].(map[string]any)
 	}
-	if len(schemas) != 3 {
+	if len(schemas) != 4 {
 		t.Fatalf("tools: %v", list)
+	}
+
+	pp := schemas["propose_preview"]
+	if pp["type"] != "object" || !reflect.DeepEqual(pp["required"], []any{"id", "summary"}) || pp["additionalProperties"] != false {
+		t.Errorf("propose_preview schema: %v", pp)
+	}
+	props := pp["properties"].(map[string]any)
+	for _, name := range []string{"id", "summary", "css", "script"} {
+		if p, ok := props[name].(map[string]any); !ok || p["type"] != "string" {
+			t.Errorf("propose_preview %s: %v", name, props[name])
+		}
 	}
 
 	ls := schemas["list_marks"]
@@ -265,7 +333,7 @@ func TestGetMark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got marks.Mark
+	var got marks.Saved
 	if err := json.Unmarshal([]byte(text), &got); err != nil {
 		t.Fatal(err)
 	}
@@ -347,6 +415,11 @@ func TestProtocolErrors(t *testing.T) {
 		{`{"jsonrpc":"2.0","id":null,"method":"ping"}`, codeInvalidRequest, nil},
 		{`{"jsonrpc":"2.0","id":{},"method":"ping"}`, codeInvalidRequest, nil},
 		{`{"jsonrpc":"2.0","id":5,"method":3}`, codeInvalidRequest, nil},
+		{`{"jsonrpc":"2.0","method":"notifications/initialized","params":42}`, codeInvalidRequest, nil},
+		{`{"jsonrpc":"2.0","id":7,"error":false}`, codeInvalidRequest, 7.0},
+		{`{"jsonrpc":"2.0","id":8,"error":{"code":1}}`, codeInvalidRequest, 8.0},
+		{`{"jsonrpc":"2.0","id":9,"result":[]}`, codeInvalidRequest, 9.0},
+		{`{"jsonrpc":"2.0","id":10,"method":"ping","params":true}`, codeInvalidRequest, 10.0},
 		{`[{"jsonrpc":"2.0","id":6,"method":"ping"}]`, codeInvalidRequest, nil},
 		{`{"jsonrpc":`, codeParseError, nil},
 		{`not json`, codeParseError, nil},

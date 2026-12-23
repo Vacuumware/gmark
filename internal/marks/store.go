@@ -20,16 +20,24 @@ import (
 // ErrNotFound is returned when a mark does not exist.
 var ErrNotFound = errors.New("mark not found")
 
+// ErrUnconfirmed is wrapped by errors for a change that took effect but whose
+// directory fsync failed, so it may not survive a power loss. The change is
+// left in place.
+var ErrUnconfirmed = errors.New("not confirmed on disk")
+
 // ErrInvalidID is returned for an ID that is not M-<n> with n a positive
 // decimal integer without leading zeros.
 var ErrInvalidID = errors.New("invalid mark ID")
 
 const highestName = ".highest"
 
-// Store reads and writes mark files in <data>/marks. Writes and deletes take
-// an exclusive flock on <data>/marks.lock, opened anew for each operation, so
-// goroutines in one process and separate processes are serialized alike.
-// Reads need no lock because files are replaced atomically.
+// Store reads and writes mark files in <data>/marks, and each mark's voice
+// notes and previews in the folder <data>/marks/M-<n>/. Writes and deletes
+// take an exclusive flock on <data>/marks.lock, opened anew for each
+// operation, so goroutines in one process and separate processes are
+// serialized alike. Get and List take a shared flock on the same file, so a
+// reader never sees a preview without every preview proposed before it, and
+// a page that applies previews as they come ends up as a reloaded page does.
 type Store struct {
 	dir      string
 	lockPath string
@@ -45,6 +53,9 @@ func (s *Store) Dir() string { return s.dir }
 
 // Path returns the file path of the mark with the given ID.
 func (s *Store) Path(id string) string { return filepath.Join(s.dir, id+".json") }
+
+// FolderPath returns the path of the folder holding a mark's voice notes.
+func (s *Store) FolderPath(id string) string { return filepath.Join(s.dir, id) }
 
 // ParseID returns the number in an ID of the form M-<n>.
 func ParseID(id string) (int, error) {
@@ -72,14 +83,36 @@ func fileNumber(name string) (int, bool) {
 	return parseNumber(strings.TrimSuffix(strings.TrimPrefix(name, "M-"), ".json"))
 }
 
-// Create saves m as a new mark. m must come from Decode. Create sets
-// schema_version, id, number, and created_at, and returns the saved mark.
-func (s *Store) Create(m Mark) (*Mark, error) {
+// folderNumber returns the mark number for a folder named M-<n>.
+func folderNumber(name string) (int, bool) {
+	if !strings.HasPrefix(name, "M-") {
+		return 0, false
+	}
+	return parseNumber(strings.TrimPrefix(name, "M-"))
+}
+
+// Create saves m as a new mark, with the voice notes written by WriteUpload,
+// in order. m must come from Decode. Create sets schema_version, id, number,
+// and created_at, and returns the saved mark.
+//
+// The voice notes are moved into the mark's folder before the mark file is
+// written, so a reader never sees the mark without them. A failure before
+// the mark file is renamed into place undoes the work and saves nothing.
+// After that only the final directory fsync can fail; then Create returns
+// the saved mark together with an error wrapping ErrUnconfirmed. The upload
+// files are gone when Create returns, whatever the result.
+func (s *Store) Create(m Mark, voices ...Upload) (*Saved, error) {
+	defer func() {
+		for _, v := range voices {
+			os.Remove(v.Path) // already gone once moved into the folder
+		}
+	}()
+	var saved *Saved
 	err := s.withLock(func() error {
 		if err := os.MkdirAll(s.dir, 0o700); err != nil {
 			return fmt.Errorf("cannot create marks directory: %v", err)
 		}
-		top, err := s.highestFileNumber()
+		top, err := s.highestUsedNumber()
 		if err != nil {
 			return err
 		}
@@ -106,32 +139,146 @@ func (s *Store) Create(m Mark) (*Mark, error) {
 		if err != nil {
 			return fmt.Errorf("cannot encode mark: %v", err)
 		}
-		return s.writeFile(m.ID+".json", append(data, '\n'))
+
+		// The folder only exists here if it was made by hand during this
+		// request; its files must never be mixed into a new mark.
+		folder := s.FolderPath(m.ID)
+		if err := failpoint("folder-check"); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(folder); err == nil {
+			return fmt.Errorf("cannot save mark %s: folder %s already exists", m.ID, folder)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("cannot check folder %s: %v", folder, err)
+		}
+
+		var moved []string
+		undo := func(cause error) error {
+			if len(voices) == 0 {
+				return cause
+			}
+			if err := s.removeNewFolder(folder, moved); err != nil {
+				return fmt.Errorf("%v; cleanup failed and folder %s was left: %v", cause, folder, err)
+			}
+			return cause
+		}
+		if len(voices) > 0 {
+			if err := os.Mkdir(folder, 0o700); err != nil {
+				return fmt.Errorf("cannot create folder %s: %v", folder, err)
+			}
+			for i, v := range voices {
+				name := voiceName(i+1, v.Ext)
+				err := failpoint("voice-rename")
+				if err == nil {
+					err = os.Rename(v.Path, filepath.Join(folder, name))
+				}
+				if err != nil {
+					return undo(fmt.Errorf("cannot move voice note into %s: %v", folder, err))
+				}
+				moved = append(moved, name)
+			}
+			if err := syncDir(folder); err != nil {
+				return undo(err)
+			}
+		}
+
+		// The saved mark is built before publication, so once the mark file
+		// is in place only the final fsync can still fail.
+		var built *Saved
+		err = failpoint("read-back")
+		if err == nil {
+			built, err = s.withAttachments(&m)
+		}
+		if err != nil {
+			return undo(err)
+		}
+		if err := s.replaceFile(s.dir, tempName(m.ID+".json"), m.ID+".json", append(data, '\n')); err != nil {
+			return undo(err)
+		}
+		saved = built
+		// The mark is published. This fsync of marks/ also makes the entry of
+		// a new folder durable.
+		err = failpoint("publish-sync")
+		if err == nil {
+			err = syncDir(s.dir)
+		}
+		if err != nil {
+			return fmt.Errorf("mark %s was saved but %w: %v", m.ID, ErrUnconfirmed, err)
+		}
+		return nil
+	})
+	if err != nil && saved == nil {
+		return nil, err
+	}
+	return saved, err
+}
+
+// removeNewFolder removes the named files from a folder Create made, then
+// the folder itself. It never removes recursively, so files it did not put
+// there are kept.
+func (s *Store) removeNewFolder(folder string, names []string) error {
+	if err := failpoint("cleanup"); err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := os.Remove(filepath.Join(folder, name)); err != nil {
+			return err
+		}
+	}
+	return os.Remove(folder)
+}
+
+// Get returns the mark with the given ID, with its voice notes and previews.
+// It reads under the lock (see Store).
+func (s *Store) Get(id string) (*Saved, error) {
+	if _, err := ParseID(id); err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(s.dir); errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	var saved *Saved
+	err := s.withReadLock(func() error {
+		m, err := s.read(id + ".json")
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %s", ErrNotFound, id)
+		}
+		if err != nil {
+			return err
+		}
+		saved, err = s.withAttachments(m)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &m, nil
-}
-
-// Get returns the mark with the given ID.
-func (s *Store) Get(id string) (*Mark, error) {
-	if _, err := ParseID(id); err != nil {
-		return nil, err
-	}
-	m, err := s.read(id + ".json")
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
-	}
-	return m, err
+	return saved, nil
 }
 
 // List returns the marks whose url equals url exactly, or all marks if url
-// is empty, ordered by number.
-func (s *Store) List(url string) ([]*Mark, error) {
+// is empty, ordered by number, each with its voice notes and previews.
+// Folders without a mark file are ignored. It reads under the lock (see
+// Store).
+func (s *Store) List(url string) ([]*Saved, error) {
+	if _, err := os.Stat(s.dir); errors.Is(err, fs.ErrNotExist) {
+		return []*Saved{}, nil
+	}
+	var list []*Saved
+	err := s.withReadLock(func() error {
+		var err error
+		list, err = s.list(url)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func (s *Store) list(url string) ([]*Saved, error) {
 	entries, err := os.ReadDir(s.dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return []*Mark{}, nil
+		return []*Saved{}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("cannot read marks directory: %v", err)
@@ -148,7 +295,7 @@ func (s *Store) List(url string) ([]*Mark, error) {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].n < files[j].n })
 
-	list := []*Mark{}
+	list := []*Saved{}
 	for _, f := range files {
 		m, err := s.read(f.name)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -157,15 +304,24 @@ func (s *Store) List(url string) ([]*Mark, error) {
 		if err != nil {
 			return nil, err
 		}
-		if url == "" || m.URL == url {
-			list = append(list, m)
+		if url != "" && m.URL != url {
+			continue
 		}
+		saved, err := s.withAttachments(m)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, saved)
 	}
 	return list, nil
 }
 
-// Delete removes the mark with the given ID. It first raises .highest to at
-// least the mark's number, so the number is never reused.
+// Delete removes the mark with the given ID, then its folder with all its
+// voice notes and previews. It first raises .highest to at least the mark's
+// number, so the number is never reused. The folder is removed only once the
+// removal of the mark file is confirmed on disk, so a crash can never bring
+// back a mark that lost some of its voice notes or previews. HTTP and MCP
+// deletes both call it.
 func (s *Store) Delete(id string) error {
 	n, err := ParseID(id)
 	if err != nil {
@@ -190,7 +346,29 @@ func (s *Store) Delete(id string) error {
 		if err := os.Remove(path); err != nil {
 			return fmt.Errorf("cannot delete mark file: %v", err)
 		}
-		return syncDir(s.dir)
+		err = failpoint("delete-sync")
+		if err == nil {
+			err = syncDir(s.dir)
+		}
+		if err != nil {
+			return fmt.Errorf("mark %s was deleted but %w; its folder %s/ was kept: %v", id, ErrUnconfirmed, id, err)
+		}
+
+		folder := s.FolderPath(id)
+		if _, err := os.Lstat(folder); errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		err = failpoint("delete-folder")
+		if err == nil {
+			err = os.RemoveAll(folder)
+		}
+		if err == nil {
+			err = syncDir(s.dir)
+		}
+		if err != nil {
+			return fmt.Errorf("mark %s was deleted, but its folder %s could not be removed: %v", id, folder, err)
+		}
+		return nil
 	})
 }
 
@@ -212,8 +390,10 @@ func (s *Store) read(name string) (*Mark, error) {
 	return &m, nil
 }
 
-// highestFileNumber returns the highest number among M-<n>.json file names, or 0.
-func (s *Store) highestFileNumber() (int, error) {
+// highestUsedNumber returns the highest number among M-<n>.json file names
+// and M-<n>/ folder names, or 0. Counting folders means a folder left
+// without its mark is never given to a new mark.
+func (s *Store) highestUsedNumber() (int, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return 0, fmt.Errorf("cannot read marks directory: %v", err)
@@ -221,6 +401,9 @@ func (s *Store) highestFileNumber() (int, error) {
 	top := 0
 	for _, e := range entries {
 		if n, ok := fileNumber(e.Name()); ok {
+			top = max(top, n)
+		}
+		if n, ok := folderNumber(e.Name()); ok && e.IsDir() {
 			top = max(top, n)
 		}
 	}
@@ -247,15 +430,24 @@ func (s *Store) readHighest() (int, bool, error) {
 }
 
 func (s *Store) writeHighest(n int) error {
-	return s.writeFile(highestName, []byte(strconv.Itoa(n)+"\n"))
+	if err := s.replaceFile(s.dir, tempName(highestName), highestName, []byte(strconv.Itoa(n)+"\n")); err != nil {
+		return err
+	}
+	return syncDir(s.dir)
 }
 
-// writeFile replaces name in the marks directory atomically: it writes
-// .<name>.tmp, fsyncs it, renames it over name, and fsyncs the directory.
+// tempName returns .<name>.tmp, the temporary file used to write name.
+func tempName(name string) string { return "." + strings.TrimPrefix(name, ".") + ".tmp" }
+
+// replaceFile replaces name in dir atomically: it writes the temporary file
+// tmpName in dir, fsyncs it, and renames it over name. The caller fsyncs dir.
 // Callers hold the lock, so the fixed temporary name is never shared; a
 // temporary file left by a crash is simply replaced.
-func (s *Store) writeFile(name string, data []byte) error {
-	tmp := filepath.Join(s.dir, "."+strings.TrimPrefix(name, ".")+".tmp")
+func (s *Store) replaceFile(dir, tmpName, name string, data []byte) error {
+	tmp := filepath.Join(dir, tmpName)
+	if err := failpoint("write:" + name); err != nil {
+		return fmt.Errorf("cannot write temporary file %s: %v", tmp, err)
+	}
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("cannot create temporary file: %v", err)
@@ -268,24 +460,33 @@ func (s *Store) writeFile(name string, data []byte) error {
 		err = cerr
 	}
 	if err != nil {
+		os.Remove(tmp)
 		return fmt.Errorf("cannot write temporary file %s: %v", tmp, err)
 	}
-	if err := os.Rename(tmp, filepath.Join(s.dir, name)); err != nil {
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		os.Remove(tmp)
 		return fmt.Errorf("cannot replace %s: %v", name, err)
 	}
-	return syncDir(s.dir)
+	return nil
 }
 
 // withLock runs fn while holding an exclusive flock on the lock file.
-// Closing the file releases the lock.
-func (s *Store) withLock(fn func() error) error {
+func (s *Store) withLock(fn func() error) error { return s.lock(syscall.LOCK_EX, fn) }
+
+// withReadLock runs fn while holding a shared flock on the lock file, so
+// readers wait for any writer but not for each other.
+func (s *Store) withReadLock(fn func() error) error { return s.lock(syscall.LOCK_SH, fn) }
+
+// lock runs fn while holding a flock of kind how on the lock file. Closing
+// the file releases the lock.
+func (s *Store) lock(how int, fn func() error) error {
 	f, err := os.OpenFile(s.lockPath, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return fmt.Errorf("cannot open lock file: %v", err)
 	}
 	defer f.Close()
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		err = syscall.Flock(int(f.Fd()), how)
 		if err != syscall.EINTR {
 			break
 		}

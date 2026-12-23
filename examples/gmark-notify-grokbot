@@ -1,0 +1,77 @@
+#!/bin/sh
+# Example gmark notify command for a Grok Bot routine webhook. It sends the
+# same short JSON message as examples/gmark-notify, signed with HMAC-SHA256.
+#
+# The webhook address and signing secret come from the environment:
+#   GMARK_GROKBOT_URL=https://example.invalid/grokbot/routine
+#   GMARK_GROKBOT_SECRET=replace-with-your-secret
+# or, for any that is unset, from the file named by GMARK_GROKBOT_CONFIG
+# (default ~/.config/gmark/grokbot.env), which holds those two lines. The file
+# is read line by line, never run as shell code. Keep it outside the repo,
+# with mode 0600.
+
+set -eu
+
+event=${GMARK_EVENT:-}
+id=${GMARK_MARK_ID:-}
+
+# Only known values go into the JSON, so nothing needs escaping.
+case ${id#M-} in
+"$id" | "" | 0* | *[!0-9]*)
+	echo "gmark-notify-grokbot: GMARK_MARK_ID is not a mark ID like M-7" >&2
+	exit 1
+	;;
+esac
+case $event in
+new_mark) message="gmark: new mark $id. Check it via MCP." ;;
+voice_note) message="gmark: new voice note on $id. Check it via MCP." ;;
+*)
+	echo "gmark-notify-grokbot: GMARK_EVENT must be new_mark or voice_note" >&2
+	exit 1
+	;;
+esac
+
+url=${GMARK_GROKBOT_URL:-}
+secret=${GMARK_GROKBOT_SECRET:-}
+config=${GMARK_GROKBOT_CONFIG:-${HOME:-}/.config/gmark/grokbot.env}
+if { [ -z "$url" ] || [ -z "$secret" ]; } && [ -r "$config" ]; then
+	while IFS= read -r line || [ -n "$line" ]; do
+		case $line in
+		GMARK_GROKBOT_URL=*) [ -n "$url" ] || url=${line#*=} ;;
+		GMARK_GROKBOT_SECRET=*) [ -n "$secret" ] || secret=${line#*=} ;;
+		esac
+	done <"$config"
+fi
+if [ -z "$url" ]; then
+	echo "gmark-notify-grokbot: GMARK_GROKBOT_URL is not set in the environment or in $config" >&2
+	exit 1
+fi
+if [ -z "$secret" ]; then
+	echo "gmark-notify-grokbot: GMARK_GROKBOT_SECRET is not set in the environment or in $config" >&2
+	exit 1
+fi
+
+body='{"source":"gmark","event":"'$event'","id":"'$id'","message":"'$message'"}'
+
+# The webhook checks HMAC-SHA256 of "<unix seconds>.<exact body bytes>",
+# sent as X-Gitomat-Signature: t=<unix seconds>,v1=<hex digest>.
+timestamp=$(date +%s)
+case $timestamp in
+"" | *[!0-9]*)
+	echo "gmark-notify-grokbot: date did not return Unix seconds" >&2
+	exit 1
+	;;
+esac
+digest=$(printf '%s.%s' "$timestamp" "$body" | openssl dgst -sha256 -hmac "$secret" -r)
+digest=${digest%% *}
+case $digest in
+"" | *[!0-9a-f]*)
+	echo "gmark-notify-grokbot: openssl did not return an HMAC-SHA256 digest" >&2
+	exit 1
+	;;
+esac
+
+printf '%s' "$body" | curl -fsS -X POST \
+	-H 'Content-Type: application/json' \
+	-H "X-Gitomat-Signature: t=$timestamp,v1=$digest" \
+	--data-binary @- "$url"

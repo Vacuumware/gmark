@@ -38,7 +38,14 @@ function startSite(getGmarkBase) {
   });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
-      resolve({ origin: `http://127.0.0.1:${server.address().port}`, close: () => server.close() });
+      const port = server.address().port;
+      resolve({
+        origin: `http://127.0.0.1:${port}`,
+        // The same site under a host name mapped to 127.0.0.1, which is not a
+        // secure context (playwright.config.js).
+        insecureOrigin: `http://gmark-insecure.test:${port}`,
+        close: () => server.close()
+      });
     });
   });
 }
@@ -57,8 +64,11 @@ async function waitForServer(url, proc) {
   throw new Error(`gmark serve did not start at ${url}`);
 }
 
+// gmarkCLI runs a gmark command. Options for execFileSync, such as input,
+// may come before the arguments.
 function gmarkCLI(dataDir, ...args) {
-  return execFileSync(process.env.GMARK_BIN, [...args, "--data", dataDir], { encoding: "utf8" });
+  const options = typeof args[0] === "object" ? args.shift() : {};
+  return execFileSync(process.env.GMARK_BIN, [...args, "--data", dataDir], { encoding: "utf8", ...options });
 }
 
 function tokenFromLinks(out) {
@@ -78,7 +88,7 @@ const test = base.test.extend({
     gmarkBase = `http://127.0.0.1:${port}`;
     fs.writeFileSync(
       path.join(dataDir, "config.json"),
-      JSON.stringify({ listen: `127.0.0.1:${port}`, origins: [site.origin], ...gmConfig })
+      JSON.stringify({ listen: `127.0.0.1:${port}`, origins: [site.origin, site.insecureOrigin], ...gmConfig })
     );
     const token = tokenFromLinks(gmarkCLI(dataDir, "link"));
     const proc = spawn(process.env.GMARK_BIN, ["serve", "--data", dataDir], { stdio: ["ignore", "ignore", "pipe"] });
@@ -94,6 +104,7 @@ const test = base.test.extend({
       dataDir,
       // url returns the site URL for a page, with an enable fragment if tok is given.
       url: (page = "index.html", tok) => `${site.origin}/${page}${tok ? `#gmark=${tok}` : ""}`,
+      insecureUrl: (page = "index.html", tok) => `${site.insecureOrigin}/${page}${tok ? `#gmark=${tok}` : ""}`,
       rotate: () => tokenFromLinks(gmarkCLI(dataDir, "token", "rotate")),
       // marks returns the saved mark files, ordered by number.
       marks: () =>
@@ -103,7 +114,23 @@ const test = base.test.extend({
           .sort((a, b) => parseInt(a.slice(2)) - parseInt(b.slice(2)))
           .map((f) => JSON.parse(fs.readFileSync(path.join(marksDir, f), "utf8"))),
       markFile: (id) => fs.readFileSync(path.join(marksDir, `${id}.json`), "utf8"),
+      // voiceFiles returns the voice note file names in a mark's folder.
+      voiceFiles: (id) => {
+        const dir = path.join(marksDir, id);
+        return fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.startsWith("voice-")).sort() : [];
+      },
+      // entries returns every name in the marks directory.
+      entries: () => (fs.existsSync(marksDir) ? fs.readdirSync(marksDir).sort() : []),
       deleteMark: (id) => fs.rmSync(path.join(marksDir, `${id}.json`)),
+      // mcp calls one tool through `gmark mcp` on stdio, as an agent would,
+      // and returns the result text. A tool error throws.
+      mcp: (name, args) => {
+        const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } };
+        const out = gmarkCLI(dataDir, { input: JSON.stringify(call) + "\n" }, "mcp");
+        const { result } = JSON.parse(out.trim().split("\n")[0]);
+        if (!result || result.isError) throw new Error(`${name}: ${out}`);
+        return result.content[0].text;
+      },
       stderr: () => stderr
     };
     await use(gm);
