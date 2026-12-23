@@ -339,7 +339,7 @@
     document.documentElement.appendChild(host);
     window.addEventListener("scroll", placeMarks, { capture: true, passive: true });
     window.addEventListener("resize", placeMarks);
-    tracker = setInterval(track, TRACK_INTERVAL);
+    tracker = setInterval(trackPage, TRACK_INTERVAL);
     poller = setInterval(poll, POLL_INTERVAL);
     document.addEventListener("visibilitychange", poll);
     setState("idle");
@@ -1014,7 +1014,7 @@
     if (noteURL() && ui) loadMarks();
   }
 
-  function track() {
+  function trackPage() {
     onNavigate();
     placeMarks();
   }

@@ -2530,3 +2530,59 @@ test.describe("recording interrupted by a poll", () => {
     expect(await page.evaluate(() => window.gmRecorders)).toBe(0);
   });
 });
+
+test.describe("box drag and tap regressions", () => {
+  test("mouse drag shows the live drag outline and saves a box mark", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.move(45, 265);
+    await page.mouse.down();
+    await page.mouse.move(230, 370, { steps: 10 });
+    await expect(page.locator(".gmark-drag")).toBeVisible();
+    expect(await page.locator(".gmark-drag").boundingBox()).toEqual({ x: 45, y: 265, width: 185, height: 105 });
+    await page.mouse.up();
+    await expect(page.locator(".gmark-drag")).toBeHidden();
+    await confirm(page);
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.kind).toBe("box");
+    expect(m.box.rect).toEqual({ x: 45, y: 265, width: 185, height: 105 });
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("touch drag shows the live drag outline and saves a box mark", async ({ page, gm }) => {
+      await open(page, gm);
+      await arm(page, true);
+      const t = await touch(page);
+      await t.start(45, 265);
+      for (let i = 1; i <= 10; i++) {
+        await t.move(45 + ((230 - 45) * i) / 10, 265 + ((370 - 265) * i) / 10);
+      }
+      await expect(page.locator(".gmark-drag")).toBeVisible();
+      expect(await page.locator(".gmark-drag").boundingBox()).toEqual({ x: 45, y: 265, width: 185, height: 105 });
+      await t.end();
+      await expect(page.locator(".gmark-drag")).toBeHidden();
+      await waitDraft(page);
+      await expect(draftOutline(page)).toBeVisible();
+      await page.waitForTimeout(550);
+      await button(page).tap();
+      const [m] = await waitForMarks(gm, 1);
+      expect(m.kind).toBe("box");
+      expect(m.box.rect).toEqual({ x: 45, y: 265, width: 185, height: 105 });
+    });
+
+    test("touch tap produces an element draft and saves an element mark", async ({ page, gm }) => {
+      await open(page, gm);
+      await arm(page, true);
+      const c = await center(page, "#target");
+      await page.touchscreen.tap(c.x, c.y);
+      await waitDraft(page);
+      await expect(draftOutline(page)).toBeVisible();
+      await button(page).tap();
+      const [m] = await waitForMarks(gm, 1);
+      expect(m.kind).toBe("element");
+      expect(m.element.selector).toBe("#target");
+    });
+  });
+});
