@@ -328,7 +328,7 @@ The same cleanup runs on `pagehide`. The recorder and tracks are kept in one pla
   - A heading: "M-7".
   - Voice notes: one row per note, "Voice note 1", with a play button. Or "No voice notes".
   - Previews: one row per preview, "1. <summary>". Or "No previews".
-  - Buttons: record (red outline, red dot), bin, and close.
+  - Buttons: record (red outline, red dot), bin (a dark outline bin icon, drawn as inline SVG), and close (×). All three are white circles, 44 × 44 CSS pixels.
 - While the menu is open, the corner button is hidden. The page stays usable outside the panel.
 - **Play**: fetches `GET /marks/M-7/voice/<k>` with the token header (10-minute timeout) and plays it with `new Audio(URL.createObjectURL(blob))`. The `Audio` object is never added to the page. Tapping again stops it. Only one note plays at a time.
 - **Record**: works as on a draft (§6.3), but stopping uploads the note straight away with `POST /marks/M-7/voice` (10-minute timeout). The button shows a spinner while uploading. While recording or uploading, the bin, close, and play buttons are greyed out and ignore taps. Results:
@@ -337,7 +337,7 @@ The same cleanup runs on `pagehide`. The recorder and tracks are kept in one pla
   - `404`: the mark is gone; it is removed from the page (§6.9) and the menu closes.
   - Other 4xx (such as `413` or `415`): "voice note not saved". The note is dropped.
   - 5xx, timeout, or network error: the note may have been saved (§4.1). The menu shows "voice note not confirmed; check the list before recording again", and the overlay at once reloads the marks with `GET /marks` and redraws the menu's voice note list from the reply, so the owner can see whether the note is there before recording it again. If the mark is no longer in the reply, it is handled as removed (§6.9).
-- **Bin**: the first tap turns it filled red with the label "delete M-7?". A second tap on it sends `DELETE /marks/M-7`. Any other tap resets it. Results:
+- **Bin**: the first tap turns it filled red with the text "delete M-7?", widening into a pill; when that ends it is the round bin icon again. Its accessible name stays "gmark: delete M-7". A second tap on it sends `DELETE /marks/M-7`. Any other tap resets it. Results:
   - `204` or `404`: the mark is removed from the page (§6.9) and the menu closes.
   - `401`: as in 0001 §7.7.
   - Other 4xx: "mark not deleted". The menu stays open.

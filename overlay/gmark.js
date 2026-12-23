@@ -135,13 +135,16 @@
     ".gmark-play { flex: none; width: 32px; height: 32px; margin: 0; padding: 0; border: 2px solid #fff;",
     "  border-radius: 50%; background: transparent; color: #fff; font: 12px/1 system-ui, sans-serif; cursor: pointer; }",
     ".gmark-actions { display: flex; gap: 12px; align-items: center; justify-content: flex-end; }",
-    ".gmark-tool { height: 44px; min-width: 44px; margin: 0; padding: 0 12px; border: 2px solid #fff;",
+    ".gmark-tool { flex: none; width: 44px; height: 44px; margin: 0; padding: 0; border: 2px solid #fff;",
     "  border-radius: 22px; background: #fff; color: #1c1c1c; font: 600 18px/1 system-ui, sans-serif; cursor: pointer; }",
-    ".gmark-mrecord { width: 44px; padding: 0; border-color: #e5484d; }",
+    ".gmark-icon { display: block; width: 22px; height: 22px; margin: auto; fill: none; stroke: currentColor;",
+    "  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }",
+    ".gmark-mrecord { border-color: #e5484d; }",
     ".gmark-mrecord::before { content: ''; display: block; width: 16px; height: 16px; margin: auto;",
     "  border-radius: 50%; background: #e5484d; }",
     ".gmark-menu-recording .gmark-mrecord::before { border-radius: 2px; }",
-    ".gmark-bin.gmark-sure { border-color: #e5484d; background: #e5484d; color: #fff; font-size: 14px; }",
+    ".gmark-bin.gmark-sure { width: auto; padding: 0 12px; border-color: #e5484d; background: #e5484d; color: #fff;",
+    "  font-size: 14px; }",
     ".gmark-menu-recording .gmark-bin, .gmark-menu-recording .gmark-close, .gmark-menu-recording .gmark-play,",
     ".gmark-menu-uploading .gmark-bin, .gmark-menu-uploading .gmark-close, .gmark-menu-uploading .gmark-play,",
     ".gmark-deleting .gmark-tool, .gmark-deleting .gmark-play { opacity: 0.5; cursor: default; }"
@@ -1329,7 +1332,7 @@
 
     var actions = div("gmark-actions");
     ui.menuRecord = tool("gmark-mrecord", "", onMenuRecord);
-    ui.bin = tool("gmark-bin", "\uD83D\uDDD1", onBin);
+    ui.bin = tool("gmark-bin", "", onBin);
     var close = tool("gmark-close", "\u00d7", onCloseMenu);
     setLabel(close, "gmark: close menu");
     actions.append(ui.menuRecord, ui.bin, close);
@@ -1363,6 +1366,25 @@
     return el;
   }
 
+  // binIcon draws an outline bin: a lid line with a handle, a body with
+  // rounded bottom corners, and two lines inside.
+  function binIcon() {
+    var ns = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "gmark-icon");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    var path = document.createElementNS(ns, "path");
+    path.setAttribute(
+      "d",
+      "M3 6h18M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6" +
+        "M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13M10 11v6M14 11v6"
+    );
+    svg.appendChild(path);
+    return svg;
+  }
+
   function setLabel(el, text) {
     el.setAttribute("aria-label", text);
     el.title = text;
@@ -1372,7 +1394,8 @@
     if (!ui.bin || !ui.panel.contains(ui.bin)) return;
     setLabel(ui.menuRecord, state === "menu-recording" ? "gmark: stop recording" : "gmark: record a voice note");
     ui.bin.classList.toggle("gmark-sure", menu.sure);
-    ui.bin.textContent = menu.sure ? "delete " + menu.id + "?" : "\uD83D\uDDD1";
+    if (menu.sure) ui.bin.textContent = "delete " + menu.id + "?";
+    else if (!ui.bin.querySelector("svg")) ui.bin.replaceChildren(binIcon());
     setLabel(ui.bin, "gmark: delete " + menu.id);
     ui.plays.forEach(function (p) {
       var on = !!playing && playing.k === p.k;

@@ -1292,6 +1292,14 @@ async function savedMark(page, gm, tap = false) {
   });
 }
 
+// binLook returns whether the bin shows its icon, its text, and its size.
+function binLook(page) {
+  return bin(page).evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { icon: !!el.querySelector("svg"), text: el.textContent, width: r.width, height: r.height };
+  });
+}
+
 async function openMenu(page, tap = false, n = 0) {
   if (tap) await badges(page).nth(n).tap();
   else await badges(page).nth(n).click();
@@ -1660,12 +1668,19 @@ test.describe("saved-mark menu", () => {
     await recordInMenu(page);
     await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
 
+    await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
+    expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 44, height: 44 });
     await bin(page).click();
     await expect(bin(page)).toHaveText("delete M-1?");
+    await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
     expect(await bin(page).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(RED);
+    const sure = await binLook(page);
+    expect(sure.icon).toBe(false);
+    expect(sure.width).toBeGreaterThan(44);
     // Any other tap takes the first one back.
     await panel(page).locator(".gmark-title").click();
     await expect(bin(page)).not.toHaveText("delete M-1?");
+    expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 44, height: 44 });
     await bin(page).click();
     await page.mouse.click(...Object.values(await center(page, "#target")));
     await expect(bin(page)).not.toHaveText("delete M-1?");
@@ -1761,6 +1776,40 @@ test.describe("saved-mark menu", () => {
       expect(gm.marks()).toEqual([]);
       expect(gm.entries()).toEqual([".highest"]);
       expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+    });
+
+    test("the menu buttons are 44 x 44 circles and the bin icon ignores page styles", async ({ page, gm }) => {
+      await savedMark(page, gm, true);
+      await page.addStyleTag({
+        content: "svg, path { display: none !important; stroke: lime !important; fill: red !important; }" +
+          " button { padding: 0 30px !important; }"
+      });
+      await openMenu(page, true);
+      const looks = await page.evaluate(() => {
+        const root = document.querySelector("gmark-overlay").shadowRoot;
+        return [".gmark-mrecord", ".gmark-bin", ".gmark-close"].map((sel) => {
+          const el = root.querySelector(sel);
+          const r = el.getBoundingClientRect();
+          return { width: r.width, height: r.height, radius: getComputedStyle(el).borderTopLeftRadius };
+        });
+      });
+      expect(looks).toEqual(Array(3).fill({ width: 44, height: 44, radius: "22px" }));
+      await expect(closeButton(page)).toHaveText("\u00d7");
+
+      const icon = await bin(page).evaluate((el) => {
+        const svg = el.querySelector("svg");
+        const s = getComputedStyle(svg);
+        const r = svg.getBoundingClientRect();
+        return { display: s.display, stroke: s.stroke, fill: s.fill, width: r.width, height: r.height, text: el.textContent };
+      });
+      expect(icon).toEqual({ display: "block", stroke: "rgb(28, 28, 28)", fill: "none", width: 22, height: 22, text: "" });
+
+      await bin(page).tap();
+      await expect(bin(page)).toHaveText("delete M-1?");
+      await panel(page).locator(".gmark-title").tap();
+      await expect(bin(page).locator("svg")).toHaveCount(1);
+      expect(await binLook(page)).toMatchObject({ width: 44, height: 44 });
+      expect(gm.marks()).toHaveLength(1);
     });
 
     test("taps elsewhere on a mark still reach the page", async ({ page, gm }) => {
