@@ -1,18 +1,33 @@
-// Browser tests for overlay/gmark.js (spec §12.2), against the real gmark
-// server. Touch drags use CDP Input.dispatchTouchEvent, because Playwright's
-// touchscreen helper only taps.
+// Browser tests for overlay/gmark.js (0001 spec §12.2 and 0002 spec §12.2),
+// against the real gmark server. Touch drags use CDP Input.dispatchTouchEvent,
+// because Playwright's touchscreen helper only taps.
 const { test, expect } = require("./fixtures");
 
 const MOBILE = { viewport: { width: 412, height: 915 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2.625 };
 
+const BLUE = "rgb(47, 111, 237)";
+const RED = "rgb(229, 72, 77)";
+const WHITE = "rgb(255, 255, 255)";
+const NOT_CONFIRMED = "save not confirmed; check the marks before saving again";
+
 // --- helpers ---
 
 const button = (page) => page.locator(".gmark-button");
+const cancelButton = (page) => page.locator(".gmark-cancel");
+const recordButton = (page) => page.locator(".gmark-record");
+const draftOutline = (page) => page.locator(".gmark-draft-mark");
 const badges = (page) => page.locator(".gmark-badge");
 const message = (page) => page.locator(".gmark-msg");
 
 function isMarksList(gm) {
   return (res) => res.request().method() === "GET" && res.url().startsWith(`${gm.base}/marks?`);
+}
+
+// posts records every POST /marks the page sends.
+function posts(page, gm) {
+  const list = [];
+  page.on("request", (r) => r.method() === "POST" && r.url() === `${gm.base}/marks` && list.push(r));
+  return list;
 }
 
 // open loads a page, optionally with an enable link, and waits until the
@@ -34,6 +49,17 @@ async function arm(page, touch = false) {
   if (touch) await button(page).tap();
   else await button(page).click();
   await expect.poll(() => overlayState(page)).toBe("armed");
+}
+
+async function waitDraft(page) {
+  await expect.poll(() => overlayState(page)).toBe("draft");
+}
+
+// confirm waits for the draft made by the last gesture and taps the check.
+async function confirm(page, touch = false) {
+  await waitDraft(page);
+  if (touch) await button(page).tap();
+  else await button(page).click();
 }
 
 async function waitForMarks(gm, n) {
@@ -76,6 +102,22 @@ async function mouseDrag(page, from, to) {
 
 const storedToken = (page) => page.evaluate(() => localStorage.getItem("gmark.token"));
 
+// look returns the computed colours and text of an overlay control.
+function look(locator) {
+  return locator.evaluate((el) => {
+    const s = getComputedStyle(el);
+    const dot = getComputedStyle(el, "::before");
+    return {
+      background: s.backgroundColor,
+      border: s.borderTopColor,
+      borderStyle: s.borderTopStyle,
+      color: s.color,
+      text: el.textContent,
+      dot: dot.content === "none" ? "" : dot.backgroundColor
+    };
+  });
+}
+
 // --- enabling ---
 
 test("enable link stores the token, removes the fragment, and mounts under <html>", async ({ page, gm }) => {
@@ -116,6 +158,7 @@ test("reopening the same enable link in an enabled tab reloads the saved marks",
   await open(page, gm);
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
+  await confirm(page);
   await waitForMarks(gm, 1);
   await waitIdle(page);
   await expect(badges(page)).toHaveText(["1"]);
@@ -162,6 +205,7 @@ test.describe("mouse", () => {
     await open(page, gm, "index.html?plan=pro");
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(m).toMatchObject({
       id: "M-1",
@@ -189,6 +233,7 @@ test.describe("mouse", () => {
     await open(page, gm);
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, ".two")));
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(m.element.selector).toBe("body > main > section > button:nth-of-type(2)");
     const found = await page.evaluate((s) => document.querySelector(s).textContent, m.element.selector);
@@ -199,6 +244,7 @@ test.describe("mouse", () => {
     await open(page, gm);
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#long")));
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(Array.from(m.element.text).length).toBe(200);
     expect(m.element.text.startsWith("\u00e9\u{1F600}")).toBe(true);
@@ -208,6 +254,7 @@ test.describe("mouse", () => {
     await open(page, gm);
     await arm(page);
     await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("box");
     expect(m.box.rect).toEqual({ x: 45, y: 265, width: 205, height: 65 });
@@ -229,6 +276,7 @@ test.describe("mouse", () => {
     await page.mouse.move(c.x + 40, c.y, { steps: 5 });
     await page.mouse.move(c.x + 3, c.y + 3, { steps: 5 });
     await page.mouse.up();
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("element");
     expect(m.element.selector).toBe("#target");
@@ -243,6 +291,10 @@ test.describe("mouse", () => {
     await page.mouse.move(700, 650, { steps: 5 });
     await expect(page.locator(".gmark-drag")).toBeVisible();
     await page.mouse.up();
+    await waitDraft(page);
+    await expect(button(page)).toBeVisible();
+    await expect(page.locator(".gmark-drag")).toBeHidden();
+    await confirm(page);
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(button(page)).toBeVisible();
@@ -277,6 +329,7 @@ test.describe("mouse", () => {
     await arm(page);
     const c = await center(page, "#target");
     await page.mouse.click(c.x, c.y);
+    await confirm(page);
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(badges(page)).toHaveText(["1"]);
@@ -291,6 +344,7 @@ test.describe("mouse", () => {
     await open(page, gm);
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
     await waitForMarks(gm, 1);
     const outline = page.locator(".gmark-mark");
     await expect.poll(async () => (await outline.boundingBox()).y).toBe(40);
@@ -304,6 +358,7 @@ test.describe("mouse", () => {
     await open(page, gm);
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
     const [mark] = await waitForMarks(gm, 1);
     expect(mark.element.selector).toBe("#target");
     const outline = page.locator(".gmark-mark");
@@ -351,6 +406,7 @@ test.describe("touch", () => {
     await arm(page, true);
     const c = await center(page, "#target");
     await page.touchscreen.tap(c.x, c.y);
+    await confirm(page, true);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("element");
     expect(m.element.selector).toBe("#target");
@@ -364,6 +420,7 @@ test.describe("touch", () => {
     await arm(page, true);
     const t = await touch(page);
     await t.drag({ x: 45, y: 265 }, { x: 250, y: 330 });
+    await confirm(page, true);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("box");
     expect(m.box.rect).toEqual({ x: 45, y: 265, width: 205, height: 65 });
@@ -376,6 +433,7 @@ test.describe("touch", () => {
     await arm(page, true);
     const t = await touch(page);
     await t.drag({ x: 100, y: 280 }, { x: 200, y: 40 });
+    await confirm(page, true);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("box");
     expect(m.box.rect).toEqual({ x: 100, y: 40, width: 100, height: 240 });
@@ -390,6 +448,9 @@ test.describe("touch", () => {
     await t.start(200, 600);
     await expect(button(page)).toBeHidden();
     await t.end();
+    await waitDraft(page);
+    await expect(button(page)).toBeVisible();
+    await confirm(page, true);
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(button(page)).toBeVisible();
@@ -417,6 +478,7 @@ test.describe("touch", () => {
     await send("touchMove", [{ x: c.x, y: c.y, id: 1 }, { x: 100, y: 800, id: 2 }]);
     await send("touchEnd", [{ x: c.x, y: c.y, id: 1 }]);
     await send("touchEnd", []);
+    await confirm(page, true);
     const [m] = await waitForMarks(gm, 1);
     expect(m.kind).toBe("element");
     expect(m.element.selector).toBe("#target");
@@ -427,11 +489,275 @@ test.describe("touch", () => {
     await arm(page, true);
     const c = await center(page, "#target");
     await page.touchscreen.tap(c.x, c.y);
+    await confirm(page, true);
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(badges(page)).toHaveText(["1"]);
     await page.touchscreen.tap(c.x, c.y);
     expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+  });
+});
+
+// --- drafts (0002 spec §6.1, §6.2, §6.4) ---
+
+test.describe("draft", () => {
+  test("a click makes a draft, and nothing is posted until the check", async ({ page, gm }) => {
+    const sent = posts(page, gm);
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+
+    await expect(draftOutline(page)).toBeVisible();
+    expect(await draftOutline(page).boundingBox()).toEqual({ x: 40, y: 40, width: 160, height: 44 });
+    expect(await look(draftOutline(page))).toMatchObject({ border: RED, borderStyle: "dashed", text: "" });
+    await expect(badges(page)).toHaveCount(0);
+    await page.waitForTimeout(500);
+    expect(sent).toHaveLength(0);
+    expect(gm.marks()).toEqual([]);
+
+    await button(page).click();
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.element.selector).toBe("#target");
+    await waitIdle(page);
+    await expect(draftOutline(page)).toBeHidden();
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(sent).toHaveLength(1);
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+  });
+
+  test("a drag makes a draft box", async ({ page, gm }) => {
+    const sent = posts(page, gm);
+    await open(page, gm);
+    await arm(page);
+    await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    await waitDraft(page);
+    expect(await draftOutline(page).boundingBox()).toEqual({ x: 45, y: 265, width: 205, height: 65 });
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+    await confirm(page);
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.box.rect).toEqual({ x: 45, y: 265, width: 205, height: 65 });
+  });
+
+  test("cancel and Escape throw the draft away and post nothing", async ({ page, gm }) => {
+    const sent = posts(page, gm);
+    await open(page, gm);
+    const c = await center(page, "#target");
+
+    await arm(page);
+    await page.mouse.click(c.x, c.y);
+    await waitDraft(page);
+    await cancelButton(page).click();
+    await waitIdle(page);
+    await expect(draftOutline(page)).toBeHidden();
+    await expect(cancelButton(page)).toBeHidden();
+
+    await arm(page);
+    await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    await waitDraft(page);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    await expect(draftOutline(page)).toBeHidden();
+
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+    expect(gm.marks()).toEqual([]);
+    expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+    // The page works again.
+    await page.mouse.click(c.x, c.y);
+    expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+  });
+
+  test("gestures on a draft are ignored and do not reach the page", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    await page.mouse.click(...Object.values(await center(page, ".two")));
+    await page.mouse.wheel(0, 300);
+    expect(await overlayState(page)).toBe("draft");
+    await expect(page.locator(".gmark-drag")).toBeHidden();
+    expect(await draftOutline(page).boundingBox()).toEqual({ x: 40, y: 40, width: 160, height: 44 });
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents, window.scrollY])).toEqual([0, [], 0]);
+    await confirm(page);
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.element.selector).toBe("#target");
+  });
+
+  test("an element draft follows its element", async ({ page, gm }) => {
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    await page.evaluate(() => (document.getElementById("target").style.top = "300px"));
+    await expect.poll(async () => (await draftOutline(page).boundingBox()).y).toBe(300);
+  });
+
+  test("buttons have the agreed positions and colours", async ({ page, gm }) => {
+    const sent = posts(page, gm);
+    await open(page, gm);
+    expect(await look(button(page))).toMatchObject({ background: WHITE, border: BLUE, color: BLUE, text: "+" });
+
+    // While drawing, the primary action is the filled blue cancel cross.
+    await arm(page);
+    expect(await look(button(page))).toMatchObject({ background: BLUE, color: WHITE, text: "\u00d7" });
+    await expect(cancelButton(page)).toBeHidden();
+    await expect(recordButton(page)).toBeHidden();
+
+    // On a draft: blue outline cancel, red outline record, filled blue check.
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    expect(await look(cancelButton(page))).toMatchObject({ background: WHITE, border: BLUE, color: BLUE, text: "\u00d7" });
+    expect(await look(recordButton(page))).toMatchObject({ background: WHITE, border: RED, dot: RED, text: "" });
+    expect(await look(button(page))).toMatchObject({ background: BLUE, border: BLUE, color: WHITE, text: "\u2713" });
+
+    const [l, m, r] = [
+      await cancelButton(page).boundingBox(),
+      await recordButton(page).boundingBox(),
+      await button(page).boundingBox()
+    ];
+    const vw = page.viewportSize().width;
+    expect(l.x).toBe(16);
+    expect(m.x + m.width / 2).toBe(vw / 2);
+    expect(r.x + r.width).toBe(vw - 16);
+    expect(new Set([l.y, m.y, r.y]).size).toBe(1);
+
+    // Record has no action yet and saves nothing.
+    await recordButton(page).click();
+    await page.waitForTimeout(300);
+    expect(await overlayState(page)).toBe("draft");
+    expect(sent).toHaveLength(0);
+  });
+
+  test("a rejected save returns to the draft, and the check can be tapped again", async ({ page, gm }) => {
+    let reject = true;
+    await page.route(`${gm.base}/marks`, (route) => {
+      if (route.request().method() !== "POST" || !reject) return route.continue();
+      return route.fulfill({
+        status: 400,
+        contentType: "application/json",
+        headers: { "Access-Control-Allow-Origin": gm.origin },
+        body: '{"error":"nope"}'
+      });
+    });
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
+    await expect(message(page)).toHaveText("mark not saved");
+    await waitDraft(page);
+    await expect(draftOutline(page)).toBeVisible();
+    expect(gm.marks()).toEqual([]);
+
+    reject = false;
+    await button(page).click();
+    const [m] = await waitForMarks(gm, 1);
+    expect(m.element.selector).toBe("#target");
+    await waitIdle(page);
+  });
+
+  test("an unconfirmed save that took effect shows the new mark next to the draft", async ({ page, gm }) => {
+    await page.route(`${gm.base}/marks`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const response = await route.fetch();
+      return route.fulfill({ response, status: 500 });
+    });
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), button(page).click()]);
+    await expect(message(page)).toHaveText(NOT_CONFIRMED);
+    expect(gm.marks()).toHaveLength(1);
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(await overlayState(page)).toBe("draft");
+    await expect(draftOutline(page)).toBeVisible();
+  });
+
+  test("an unconfirmed save that did not take effect shows no new mark", async ({ page, gm }) => {
+    let fail = "500";
+    await page.route(`${gm.base}/marks`, (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      if (fail === "network") return route.abort();
+      return route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        headers: { "Access-Control-Allow-Origin": gm.origin },
+        body: '{"error":"disk"}'
+      });
+    });
+    await open(page, gm);
+    await arm(page);
+    await page.mouse.click(...Object.values(await center(page, "#target")));
+    await waitDraft(page);
+
+    for (fail of ["500", "network"]) {
+      await Promise.all([page.waitForResponse(isMarksList(gm)), button(page).click()]);
+      await expect(message(page)).toHaveText(NOT_CONFIRMED);
+      expect(await overlayState(page)).toBe("draft");
+      await expect(draftOutline(page)).toBeVisible();
+      await expect(badges(page)).toHaveCount(0);
+      expect(gm.marks()).toEqual([]);
+    }
+
+    await cancelButton(page).click();
+    await waitIdle(page);
+    expect(gm.marks()).toEqual([]);
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("a tap makes a draft, and tapping the check saves it", async ({ page, gm }) => {
+      const sent = posts(page, gm);
+      await open(page, gm);
+      await arm(page, true);
+      await page.touchscreen.tap(...Object.values(await center(page, "#target")));
+      await waitDraft(page);
+      await expect(draftOutline(page)).toBeVisible();
+      await expect(cancelButton(page)).toBeVisible();
+      await expect(recordButton(page)).toBeVisible();
+      await page.waitForTimeout(300);
+      expect(sent).toHaveLength(0);
+      await button(page).tap();
+      const [m] = await waitForMarks(gm, 1);
+      expect(m.element.selector).toBe("#target");
+      await waitIdle(page);
+      await expect(badges(page)).toHaveText(["1"]);
+      expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+    });
+
+    test("a drawn box makes a draft, and tapping cancel posts nothing", async ({ page, gm }) => {
+      const sent = posts(page, gm);
+      await open(page, gm);
+      await arm(page, true);
+      const t = await touch(page);
+      await t.drag({ x: 45, y: 265 }, { x: 250, y: 330 });
+      await waitDraft(page);
+      expect(await draftOutline(page).boundingBox()).toEqual({ x: 45, y: 265, width: 205, height: 65 });
+      await cancelButton(page).tap();
+      await waitIdle(page);
+      await page.waitForTimeout(300);
+      expect(sent).toHaveLength(0);
+      expect(gm.marks()).toEqual([]);
+      expect(await page.evaluate(() => window.pageEvents)).toEqual([]);
+    });
+
+    test("buttons sit along the bottom edge", async ({ page, gm }) => {
+      await open(page, gm);
+      await arm(page, true);
+      await page.touchscreen.tap(...Object.values(await center(page, "#target")));
+      await waitDraft(page);
+      const boxes = [
+        await cancelButton(page).boundingBox(),
+        await recordButton(page).boundingBox(),
+        await button(page).boundingBox()
+      ];
+      expect(boxes.map((b) => b.x + b.width / 2)).toEqual([38, 206, 374]);
+      expect(boxes.map((b) => b.y + b.height)).toEqual([899, 899, 899]);
+    });
   });
 });
 
@@ -443,6 +769,7 @@ test("requests carry X-Gmark-Token and never put the token in a URL", async ({ p
   await open(page, gm);
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
+  await confirm(page);
   await waitForMarks(gm, 1);
   await waitIdle(page);
 
@@ -463,6 +790,7 @@ test("a 401 turns the overlay off and clears the stored token", async ({ page, g
   gm.rotate();
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
+  await confirm(page);
   await expect(page.locator("gmark-overlay")).toHaveCount(0);
   expect(await storedToken(page)).toBeNull();
   expect(gm.marks()).toEqual([]);
@@ -489,6 +817,7 @@ test("a late 401 in one tab does not clear a newer token from another tab", asyn
 
   await arm(a);
   await a.mouse.click(...Object.values(await center(a, "#target")));
+  await confirm(a);
   // Tab A switches to the newer stored token instead of turning off.
   await waitIdle(a);
   expect(await storedToken(a)).toBe(newToken);
@@ -497,6 +826,7 @@ test("a late 401 in one tab does not clear a newer token from another tab", asyn
 
   await arm(a);
   await a.mouse.click(...Object.values(await center(a, "#target")));
+  await confirm(a);
   await waitForMarks(gm, 1);
   await waitIdle(a);
   await expect(badges(a)).toHaveText(["1"]);
@@ -536,41 +866,16 @@ test("a stale 401 for a replaced token in the same tab is ignored", async ({ pag
   await expect(button(page)).toBeVisible();
 });
 
-test("a failed save shows a message and returns to idle", async ({ page, gm }) => {
-  let status = 400;
-  await page.route(`${gm.base}/marks`, (route) => {
-    if (route.request().method() !== "POST") return route.continue();
-    return route.fulfill({
-      status,
-      contentType: "application/json",
-      headers: { "Access-Control-Allow-Origin": gm.origin },
-      body: '{"error":"nope"}'
-    });
-  });
-  await open(page, gm);
-  const c = await center(page, "#target");
-
-  await arm(page);
-  await page.mouse.click(c.x, c.y);
-  await waitIdle(page);
-  await expect(message(page)).toHaveText("mark not saved");
-
-  status = 500;
-  await arm(page);
-  await page.mouse.click(c.x, c.y);
-  await waitIdle(page);
-  await expect(message(page)).toHaveText("save not confirmed; reload to check");
-  await expect(page.locator("gmark-overlay")).toHaveCount(1);
-});
-
 test("a deleted mark disappears after reload", async ({ page, gm }) => {
   await open(page, gm);
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
+  await confirm(page);
   await waitForMarks(gm, 1);
   await waitIdle(page);
   await arm(page);
   await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+  await confirm(page);
   await waitForMarks(gm, 2);
   await waitIdle(page);
   await expect(badges(page)).toHaveText(["1", "2"]);
@@ -588,6 +893,7 @@ test("marks saved on a page with a fragment are shown on the page without it", a
   await page.evaluate(() => (location.hash = "#faq"));
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
+  await confirm(page);
   const [m] = await waitForMarks(gm, 1);
   expect(m.url).toBe(`${gm.origin}/index.html`);
 });
@@ -606,6 +912,7 @@ test.describe("without a required token", () => {
 
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
     const [m] = await waitForMarks(gm, 1);
     expect(m.element.selector).toBe("#target");
     await waitIdle(page);
@@ -625,6 +932,7 @@ test.describe("without a required token", () => {
     await open(page, gm, "index.html", "");
     await arm(page);
     await page.mouse.click(...Object.values(await center(page, "#target")));
+    await confirm(page);
     await waitForMarks(gm, 1);
     await waitIdle(page);
     await expect(page.locator("gmark-overlay")).toHaveCount(1);
@@ -645,6 +953,7 @@ test.describe("without a required token", () => {
       await arm(page, true);
       const c = await center(page, "#target");
       await page.touchscreen.tap(c.x, c.y);
+      await confirm(page, true);
       const [m] = await waitForMarks(gm, 1);
       expect(m.element.selector).toBe("#target");
       expect(await page.evaluate(() => window.targetClicks)).toBe(0);

@@ -87,7 +87,7 @@ Add one tag to the development build of your site, pointing at the gmark server:
 <script src="http://100.64.0.1:7391/gmark.js"></script>
 ```
 
-Without a stored token the overlay does nothing, unless `require_token` is `false`. With one, a small button appears in the bottom-right corner. Tap it, then tap an element or drag a box. Each saved mark is drawn on the page with its number. Tap the button again, or press Escape, to cancel.
+Without a stored token the overlay does nothing, unless `require_token` is `false`. With one, a small button appears in the bottom-right corner. Tap it, then tap an element or drag a box. Tap the button again, or press Escape, to cancel. When you lift your finger, the mark is shown as a dashed draft and nothing is saved yet: tap the check to save it, or the cross on the left (or Escape) to throw it away. Each saved mark is drawn on the page with its number.
 
 Remove the tag before release.
 

@@ -26,7 +26,7 @@
   var MAX_HTML = 2000; // Unicode code points
   var MAX_BOX_ELEMENTS = 20;
   var NOT_SAVED = "mark not saved";
-  var NOT_CONFIRMED = "save not confirmed; reload to check";
+  var NOT_CONFIRMED = "save not confirmed; check the marks before saving again";
   var NOT_SUPPORTED = "not supported here";
 
   var HOST_STYLE = {
@@ -52,17 +52,35 @@
     ".gmark-layer { position: fixed; inset: 0; display: none; background: transparent; cursor: crosshair;",
     "  pointer-events: auto; touch-action: none; user-select: none; -webkit-user-select: none;",
     "  -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }",
-    ".gmark-armed .gmark-layer, .gmark-saving .gmark-layer { display: block; }",
+    ".gmark-armed .gmark-layer, .gmark-draft .gmark-layer, .gmark-saving .gmark-layer { display: block; }",
+    ".gmark-draft .gmark-layer { cursor: default; }",
     ".gmark-saving .gmark-layer { cursor: progress; }",
+    ".gmark-draft-mark { position: fixed; display: none; border: 2px dashed #e5484d; border-radius: 2px;",
+    "  pointer-events: none; }",
+    ".gmark-draft .gmark-draft-mark, .gmark-saving .gmark-draft-mark { display: block; }",
     ".gmark-drag { position: fixed; display: none; border: 2px dashed #2f6fed; background: rgba(47, 111, 237, 0.12);",
     "  pointer-events: none; }",
-    ".gmark-button { position: fixed; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom, 0px));",
+    ".gmark-control { position: fixed; bottom: calc(16px + env(safe-area-inset-bottom, 0px));",
     "  width: 44px; height: 44px; margin: 0; padding: 0; border: 2px solid #2f6fed; border-radius: 50%;",
     "  background: #fff; color: #2f6fed; font: 600 24px/1 system-ui, sans-serif; cursor: pointer;",
     "  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3); pointer-events: auto; touch-action: manipulation;",
     "  -webkit-tap-highlight-color: transparent; }",
-    ".gmark-armed .gmark-button { background: #2f6fed; color: #fff; }",
-    ".gmark-saving .gmark-button { opacity: 0.5; cursor: progress; }",
+    ".gmark-button { right: 16px; }",
+    ".gmark-cancel { left: 16px; }",
+    ".gmark-record { left: calc(50% - 22px); border-color: #e5484d; }",
+    ".gmark-record::before { content: ''; display: block; width: 16px; height: 16px; margin: auto;",
+    "  border-radius: 50%; background: #e5484d; }",
+    ".gmark-cancel, .gmark-record { display: none; }",
+    ".gmark-draft .gmark-cancel, .gmark-draft .gmark-record,",
+    ".gmark-saving .gmark-cancel, .gmark-saving .gmark-record { display: block; }",
+    ".gmark-armed .gmark-button, .gmark-draft .gmark-button, .gmark-saving .gmark-button {",
+    "  background: #2f6fed; color: #fff; }",
+    ".gmark-saving .gmark-control { cursor: progress; }",
+    ".gmark-saving .gmark-cancel, .gmark-saving .gmark-record { opacity: 0.5; }",
+    ".gmark-saving .gmark-button::before { content: ''; display: block; width: 18px; height: 18px; margin: auto;",
+    "  border: 3px solid rgba(255, 255, 255, 0.4); border-top-color: #fff; border-radius: 50%;",
+    "  animation: gmark-spin 0.8s linear infinite; }",
+    "@keyframes gmark-spin { to { transform: rotate(360deg); } }",
     ".gmark-down .gmark-button { display: none; }",
     ".gmark-msg { position: fixed; display: none; max-width: 220px; padding: 6px 10px; border-radius: 6px;",
     "  background: #1c1c1c; color: #fff; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3); pointer-events: none; }",
@@ -80,10 +98,19 @@
 
   var IDENT = /^(?:--|-?[A-Za-z_\u0080-\uFFFF])[\w\u0080-\uFFFF-]*$/;
 
+  // The corner button's text and label in each state.
+  var BUTTON = {
+    idle: ["+", "gmark: mark something"],
+    armed: ["\u00d7", "gmark: cancel"],
+    draft: ["\u2713", "gmark: save mark"],
+    saving: ["", "gmark: saving"]
+  };
+
   var token = null; // the token in use; "" when no token is required; null while off
-  var state = "off"; // off, idle, armed, saving
+  var state = "off"; // off, idle, armed, draft, saving
   var ui = null;
   var gesture = null;
+  var draft = null; // {mark, box, pos}: the unsaved mark, placed like a saved one
   var drawn = []; // {mark, box, pos}
   var tracker = 0;
   var msgTimer = 0;
@@ -184,16 +211,19 @@
     var marks = div("gmark-marks");
     var layer = div("gmark-layer");
     var drag = div("gmark-drag");
-    var button = document.createElement("button");
-    button.className = "gmark-button";
-    button.type = "button";
+    var draftBox = div("gmark-draft-mark");
+    var cancel = control("gmark-cancel", "\u00d7", "gmark: cancel mark");
+    var record = control("gmark-record", "", "gmark: record a voice note");
+    var button = control("gmark-button", "", "");
     var msg = div("gmark-msg");
-    root.append(marks, layer, drag, button, msg);
+    root.append(marks, draftBox, layer, drag, cancel, record, button, msg);
     shadow.appendChild(root);
 
     STOPPED_EVENTS.forEach(function (type) {
       layer.addEventListener(type, stop, { passive: false });
-      button.addEventListener(type, stop, { passive: true });
+      [cancel, record, button].forEach(function (el) {
+        el.addEventListener(type, stop, { passive: true });
+      });
     });
     layer.addEventListener("pointerdown", onDown);
     layer.addEventListener("pointermove", onMove);
@@ -202,8 +232,9 @@
     layer.addEventListener("contextmenu", prevent);
     layer.addEventListener("wheel", onWheel, { passive: false });
     button.addEventListener("click", onButton);
+    cancel.addEventListener("click", onCancelDraft);
 
-    ui = { host: host, root: root, marks: marks, layer: layer, drag: drag, button: button, msg: msg };
+    ui = { host: host, root: root, marks: marks, draftBox: draftBox, layer: layer, drag: drag, button: button, msg: msg };
     document.documentElement.appendChild(host);
     window.addEventListener("scroll", placeMarks, { capture: true, passive: true });
     window.addEventListener("resize", placeMarks);
@@ -248,6 +279,16 @@
     return el;
   }
 
+  function control(className, text, label) {
+    var el = document.createElement("button");
+    el.className = "gmark-control " + className;
+    el.type = "button";
+    el.textContent = text;
+    el.setAttribute("aria-label", label);
+    el.title = label;
+    return el;
+  }
+
   function stop(e) {
     e.stopPropagation();
   }
@@ -258,29 +299,37 @@
 
   // --- states ---
 
+  // Escape is caught only while armed or on a draft, where it cancels.
+  function escapes(s) {
+    return s === "armed" || s === "draft";
+  }
+
   function setState(next) {
-    if (state === "armed" && next !== "armed") {
-      window.removeEventListener("keydown", onKey, true);
-      endGesture();
-    }
-    if (next === "armed" && state !== "armed") {
-      window.addEventListener("keydown", onKey, true);
-    }
+    if (escapes(state) && !escapes(next)) window.removeEventListener("keydown", onKey, true);
+    if (!escapes(state) && escapes(next)) window.addEventListener("keydown", onKey, true);
+    if (state === "armed" && next !== "armed") endGesture();
+    if (next === "idle" || next === "off") draft = null;
     state = next;
     if (!ui) return;
     ui.root.className = "gmark-root gmark-" + next;
-    ui.button.textContent = next === "armed" ? "\u00d7" : next === "saving" ? "\u2026" : "+";
-    ui.button.setAttribute("aria-label", next === "armed" ? "gmark: cancel" : "gmark: mark something");
-    ui.button.title = ui.button.getAttribute("aria-label");
+    var b = BUTTON[next] || BUTTON.idle;
+    ui.button.textContent = b[0];
+    ui.button.setAttribute("aria-label", b[1]);
+    ui.button.title = b[1];
   }
 
   function onButton() {
     if (state === "idle") setState("armed");
     else if (state === "armed") setState("idle");
+    else if (state === "draft") save();
+  }
+
+  function onCancelDraft() {
+    if (state === "draft") setState("idle");
   }
 
   function onKey(e) {
-    if (e.key !== "Escape" || state !== "armed") return;
+    if (e.key !== "Escape" || !escapes(state)) return;
     e.stopPropagation();
     e.preventDefault();
     setState("idle");
@@ -321,9 +370,10 @@
     if (gesture && e.pointerId === gesture.id) endGesture();
   }
 
-  // A mouse wheel would scroll the page under a drag in progress.
+  // A mouse wheel would scroll the page under a drag in progress, or under an
+  // open draft, which touch cannot scroll either.
   function onWheel(e) {
-    if (gesture) e.preventDefault();
+    if (gesture || state === "draft" || state === "saving") e.preventDefault();
   }
 
   function track(e) {
@@ -373,12 +423,12 @@
     var element = describe(target);
     element.html = html.text;
     element.html_truncated = html.cut;
-    save({ kind: "element", element: element });
+    makeDraft({ kind: "element", element: element });
   }
 
   function markBox(r) {
     var found = elementsInBox(r);
-    save({
+    makeDraft({
       kind: "box",
       box: {
         rect: docRect(r),
@@ -546,7 +596,15 @@
       });
   }
 
-  function save(fields) {
+  // makeDraft shows the mark, described as the page is now, as a draft.
+  // Nothing is sent until the check is tapped.
+  function makeDraft(fields) {
+    draft = { mark: markBody(fields), box: ui.draftBox, pos: "" };
+    setState("draft");
+    placeMark(draft);
+  }
+
+  function markBody(fields) {
     var body = {
       kind: fields.kind,
       url: pageURL(),
@@ -567,35 +625,48 @@
     if (uad && typeof uad.platform === "string") {
       body.client_hints = { platform: uad.platform, mobile: !!uad.mobile };
     }
+    return body;
+  }
 
+  // save sends the draft. A 401 follows reject401 and drops the draft. Any
+  // other failure goes back to the draft. A 5xx,
+  // timeout, or network error may have saved the mark after all, so it is
+  // not reported as a failure, and the marks are reloaded to show what the
+  // server has.
+  function save() {
     setState("saving");
     var sent = token;
-    request("POST", "/marks", sent, JSON.stringify(body)).then(
+    request("POST", "/marks", sent, JSON.stringify(draft.mark)).then(
       function (res) {
         if (res.status === 401) {
           var result = reject401(sent);
-          if (result === "switched" && state === "saving") setState("idle");
-          if (result === "stale") finishSave(NOT_SAVED);
+          if (state !== "saving") return;
+          setState("idle");
+          if (result === "stale") {
+            showMessage(NOT_SAVED, 4000);
+            loadMarks();
+          }
           return;
         }
+        if (state !== "saving") return;
         if (res.status === 201) {
-          if (res.data && state === "saving") drawMarks(drawn.map(markOf).concat([res.data]));
-          finishSave("");
+          if (res.data) drawMarks(drawn.map(markOf).concat([res.data]));
+          setState("idle");
+          loadMarks();
           return;
         }
-        finishSave(res.status >= 400 && res.status < 500 ? NOT_SAVED : NOT_CONFIRMED);
+        backToDraft(res.status >= 400 && res.status < 500 ? NOT_SAVED : NOT_CONFIRMED);
       },
       function () {
-        finishSave(NOT_CONFIRMED);
+        if (state === "saving") backToDraft(NOT_CONFIRMED);
       }
     );
   }
 
-  function finishSave(message) {
-    if (state !== "saving") return;
-    setState("idle");
-    if (message) showMessage(message, 4000);
-    loadMarks();
+  function backToDraft(message) {
+    setState("draft");
+    showMessage(message, 6000);
+    if (message === NOT_CONFIRMED) loadMarks();
   }
 
   function loadMarks() {
@@ -639,19 +710,22 @@
   // placeMarks moves each outline to where its mark is now. It only reads
   // page positions and writes the overlay's own styles.
   function placeMarks() {
-    drawn.forEach(function (d) {
-      var r = markRect(d);
-      var left = round(r.x - window.scrollX);
-      var top = round(r.y - window.scrollY);
-      var pos = left + "," + top + "," + r.width + "," + r.height;
-      if (pos === d.pos) return;
-      d.pos = pos;
-      var s = d.box.style;
-      s.left = left + "px";
-      s.top = top + "px";
-      s.width = r.width + "px";
-      s.height = r.height + "px";
-    });
+    drawn.forEach(placeMark);
+    if (draft) placeMark(draft);
+  }
+
+  function placeMark(d) {
+    var r = markRect(d);
+    var left = round(r.x - window.scrollX);
+    var top = round(r.y - window.scrollY);
+    var pos = left + "," + top + "," + r.width + "," + r.height;
+    if (pos === d.pos) return;
+    d.pos = pos;
+    var s = d.box.style;
+    s.left = left + "px";
+    s.top = top + "px";
+    s.width = r.width + "px";
+    s.height = r.height + "px";
   }
 
   // markRect returns a mark's rectangle in document coordinates: the marked
