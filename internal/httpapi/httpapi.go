@@ -61,8 +61,9 @@ type handler struct {
 // true they also need the current token; when false the token header is
 // ignored. script is served at /gmark.js. The token file is read on every
 // mark request, so a rotated token takes effect without a restart. notifier
-// is started for every mark created through POST /marks; nil means no notify
-// command is configured.
+// is started for every mark created through POST /marks and every voice note
+// added through POST /marks/M-<n>/voice; nil means no notify command is
+// configured.
 func New(dataDir string, origins []string, requireToken bool, script []byte, notifier *notify.Notifier, logger *log.Logger) http.Handler {
 	allowed := make(map[string]bool, len(origins))
 	for _, o := range origins {
@@ -283,7 +284,8 @@ func (h *handler) deleteMark(w http.ResponseWriter, id string) {
 
 // addVoice streams the body, the raw audio, to a synced upload file and
 // adds it to the mark. The mark is checked before the body is read, and
-// again by AddVoice under the store lock.
+// again by AddVoice under the store lock. Notify runs only once the note is
+// confirmed on disk.
 func (h *handler) addVoice(w http.ResponseWriter, r *http.Request, id string) {
 	extendDeadlines(w, true)
 	if _, err := h.store.Get(id); errors.Is(err, marks.ErrNotFound) {
@@ -306,6 +308,7 @@ func (h *handler) addVoice(w http.ResponseWriter, r *http.Request, id string) {
 	saved, err := h.store.AddVoice(id, u)
 	switch {
 	case err == nil:
+		h.startNotify(notify.VoiceNote, id)
 		writeJSON(w, http.StatusCreated, saved)
 	case errors.Is(err, marks.ErrNotFound):
 		writeError(w, http.StatusNotFound, "mark not found")
@@ -520,7 +523,7 @@ func (h *handler) saveMark(w http.ResponseWriter, m marks.Mark, voices ...marks.
 		writeError(w, http.StatusInternalServerError, "cannot save mark")
 		return
 	}
-	h.startNotify(saved.ID)
+	h.startNotify(notify.NewMark, saved.ID)
 	writeJSON(w, http.StatusCreated, saved)
 }
 
@@ -539,16 +542,16 @@ func extendDeadlines(w http.ResponseWriter, read bool) {
 	_ = rc.SetWriteDeadline(deadline)
 }
 
-func (h *handler) startNotify(id string) {
+func (h *handler) startNotify(event notify.Event, id string) {
 	if h.notify == nil {
 		return
 	}
 	file, err := filepath.Abs(h.store.Path(id))
 	if err != nil {
-		h.log.Printf("notify command for %s not run: %v", id, err)
+		h.log.Printf("notify command for %s on %s not run: %v", event, id, err)
 		return
 	}
-	h.notify.Start(id, file)
+	h.notify.Start(event, id, file)
 }
 
 func (h *handler) listMarks(w http.ResponseWriter, r *http.Request) {

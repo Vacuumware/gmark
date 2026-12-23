@@ -657,7 +657,7 @@ func TestOverHTTP(t *testing.T) {
 }
 
 // notifyScript writes an executable notify command that appends one line per
-// run to runs: its arguments, the environment variables, and whether the mark
+// run to runs: its arguments, the GMARK_ variables, and whether the mark
 // file already held the mark when it ran. It then exits with status.
 func notifyScript(t *testing.T, runs string, status int) []string {
 	t.Helper()
@@ -665,7 +665,7 @@ func notifyScript(t *testing.T, runs string, status int) []string {
 	body := `#!/bin/sh
 saved=no
 grep -q "\"id\": \"$GMARK_MARK_ID\"" "$GMARK_MARK_FILE" && saved=yes
-echo "args=$* id=$GMARK_MARK_ID file=$GMARK_MARK_FILE saved=$saved" >> "$1"
+echo "args=$* event=$GMARK_EVENT id=$GMARK_MARK_ID file=$GMARK_MARK_FILE saved=$saved" >> "$1"
 exit ` + strconv.Itoa(status) + "\n"
 	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
@@ -701,7 +701,7 @@ func TestNotifyRunsOncePerNewMark(t *testing.T) {
 	var want []string
 	for _, id := range []string{"M-1", "M-2"} {
 		file := filepath.Join(marksDir, id+".json")
-		want = append(want, "args="+runs+" "+id+" id="+id+" file="+file+" saved=yes")
+		want = append(want, "args="+runs+" "+id+" event=new_mark id="+id+" file="+file+" saved=yes")
 	}
 	lines := strings.Split(strings.TrimSpace(readFile(t, runs)), "\n")
 	sort.Strings(lines)

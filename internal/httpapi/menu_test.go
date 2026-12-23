@@ -231,6 +231,77 @@ func TestUnconfirmedAddVoiceAndDeleteAre500(t *testing.T) {
 	}
 }
 
+func TestNotifyRunsOncePerNewVoiceNote(t *testing.T) {
+	runs := filepath.Join(t.TempDir(), "runs")
+	s := newTestServerWithNotify(t, &config.Notify{Command: voiceNotifyScript(t, runs), Timeout: 5 * time.Second})
+	wantStatus(t, s.post(elementBody), http.StatusCreated)
+	s.notify.Wait()
+
+	wantStatus(t, s.addVoice("M-1", "audio/webm", "a"), http.StatusCreated)
+	s.notify.Wait()
+	wantStatus(t, s.addVoice("M-1", "audio/ogg", "b"), http.StatusCreated)
+	// Requests that add no voice note never notify, and nor do previews,
+	// deletes, or reads.
+	wantError(t, s.addVoice("M-9", "audio/webm", "a"), http.StatusNotFound)
+	wantError(t, s.addVoice("M-1", "audio/wav", "a"), http.StatusUnsupportedMediaType)
+	wantError(t, s.addVoice("M-1", "audio/webm", ""), http.StatusBadRequest)
+	wantError(t, s.send(http.MethodPost, "/marks/M-1/voice", origin, "wrong", "audio/webm", strings.NewReader("a")), http.StatusUnauthorized)
+	wantStatus(t, s.send(http.MethodGet, "/marks/M-1/voice/1", origin, s.token, "", nil), http.StatusOK)
+	wantStatus(t, s.list(pageURL), http.StatusOK)
+	s.notify.Wait()
+	wantStatus(t, s.send(http.MethodDelete, "/marks/M-1", origin, s.token, "", nil), http.StatusNoContent)
+	s.notify.Wait()
+
+	want := "new_mark M-1: \n" +
+		"voice_note M-1: voice-1.webm \n" +
+		"voice_note M-1: voice-1.webm voice-2.ogg \n"
+	if got := readFile(t, runs); got != want {
+		t.Errorf("notify runs:\n%s\nwant:\n%s", got, want)
+	}
+	if s.logs.Len() != 0 {
+		t.Errorf("unexpected log output: %q", s.logs.String())
+	}
+}
+
+func TestNotifyForVoiceNoteArgumentsAndFailure(t *testing.T) {
+	runs := filepath.Join(t.TempDir(), "runs")
+	s := newTestServerWithNotify(t, &config.Notify{Command: notifyScript(t, runs, 1), Timeout: 5 * time.Second})
+	wantStatus(t, s.post(elementBody), http.StatusCreated)
+	s.notify.Wait()
+	s.logs.Reset()
+
+	rec := s.addVoice("M-1", "audio/webm", "a")
+	wantStatus(t, rec, http.StatusCreated)
+	s.notify.Wait()
+
+	file := filepath.Join(config.MarksDir(s.dir), "M-1.json")
+	lines := strings.Split(strings.TrimSpace(readFile(t, runs)), "\n")
+	if want := "args=" + runs + " M-1 event=voice_note id=M-1 file=" + file + " saved=yes"; len(lines) != 2 || lines[1] != want {
+		t.Errorf("notify runs:\n%s\nwant the second to be:\n%s", strings.Join(lines, "\n"), want)
+	}
+	if got := s.logs.String(); !strings.Contains(got, "voice_note on M-1") || !strings.Contains(got, "exit status 1") {
+		t.Errorf("log should report the failed notify for the voice note on M-1: %q", got)
+	}
+	if m, err := marks.New(s.dir).Get("M-1"); err != nil || len(m.VoiceNotes) != 1 {
+		t.Errorf("voice note lost after failed notify: %+v, %v", m, err)
+	}
+}
+
+func TestUnconfirmedVoiceNoteDoesNotNotify(t *testing.T) {
+	runs := filepath.Join(t.TempDir(), "runs")
+	s := newTestServerWithNotify(t, &config.Notify{Command: voiceNotifyScript(t, runs), Timeout: 5 * time.Second})
+	wantStatus(t, s.post(elementBody), http.StatusCreated)
+	s.notify.Wait()
+
+	setFailpoint(t, "marks-sync")
+	wantError(t, s.addVoice("M-1", "audio/webm", "a"), http.StatusInternalServerError)
+	marks.Failpoint = nil
+	s.notify.Wait()
+	if got := readFile(t, runs); got != "new_mark M-1: \n" {
+		t.Errorf("notify runs = %q", got)
+	}
+}
+
 func TestServeVoiceNote(t *testing.T) {
 	s := newTestServer(t)
 	wantStatus(t, s.postParts(part{"mark", "", elementBody}, voicePart("audio/webm", "webm bytes"), voicePart("audio/mp4", "mp4 bytes")), http.StatusCreated)

@@ -265,12 +265,24 @@ func TestPostMultipartWithoutRequiredToken(t *testing.T) {
 	wantError(t, rec, http.StatusForbidden)
 }
 
-// voiceNotifyScript records, for each run, the files in the mark's folder.
+// voiceNotifyScript records, for each run, the event, the mark, the files in
+// the mark's folder, and the names of any GMARK_ variables beyond the three
+// in spec §7. It first clears the test's own GMARK_ variables until the test
+// ends, so a developer's settings, which may hold secrets, never reach the
+// command or a failure message.
 func voiceNotifyScript(t *testing.T, runs string) []string {
 	t.Helper()
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(name, "GMARK_") {
+			t.Setenv(name, "")
+			os.Unsetenv(name)
+		}
+	}
 	path := filepath.Join(t.TempDir(), "notify.sh")
 	body := `#!/bin/sh
-echo "$GMARK_MARK_ID: $(ls "$(dirname "$GMARK_MARK_FILE")/$GMARK_MARK_ID" | tr '\n' ' ')" >> "$1"
+extra=$(env | grep '^GMARK_' | cut -d= -f1 | grep -v -x -e GMARK_EVENT -e GMARK_MARK_ID -e GMARK_MARK_FILE | tr '\n' ' ')
+echo "$GMARK_EVENT $GMARK_MARK_ID: $(ls "$(dirname "$GMARK_MARK_FILE")/$GMARK_MARK_ID" | tr '\n' ' ')$extra" >> "$1"
 `
 	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
@@ -284,7 +296,7 @@ func TestNotifyRunsOnceAfterVoiceNotesAreSaved(t *testing.T) {
 	wantStatus(t, s.postParts(part{"mark", "", elementBody}, voicePart("audio/webm", "a"), voicePart("audio/webm", "b")), http.StatusCreated)
 	wantStatus(t, s.postParts(part{"mark", "", elementBody}, voicePart("audio/wav", "a")), http.StatusUnsupportedMediaType)
 	s.notify.Wait()
-	if got := readFile(t, runs); got != "M-1: voice-1.webm voice-2.webm \n" {
+	if got := readFile(t, runs); got != "new_mark M-1: voice-1.webm voice-2.webm \n" {
 		t.Errorf("notify runs = %q", got)
 	}
 }
