@@ -64,8 +64,11 @@ async function waitForServer(url, proc) {
   throw new Error(`gmark serve did not start at ${url}`);
 }
 
+// gmarkCLI runs a gmark command. Options for execFileSync, such as input,
+// may come before the arguments.
 function gmarkCLI(dataDir, ...args) {
-  return execFileSync(process.env.GMARK_BIN, [...args, "--data", dataDir], { encoding: "utf8" });
+  const options = typeof args[0] === "object" ? args.shift() : {};
+  return execFileSync(process.env.GMARK_BIN, [...args, "--data", dataDir], { encoding: "utf8", ...options });
 }
 
 function tokenFromLinks(out) {
@@ -119,6 +122,15 @@ const test = base.test.extend({
       // entries returns every name in the marks directory.
       entries: () => (fs.existsSync(marksDir) ? fs.readdirSync(marksDir).sort() : []),
       deleteMark: (id) => fs.rmSync(path.join(marksDir, `${id}.json`)),
+      // mcp calls one tool through `gmark mcp` on stdio, as an agent would,
+      // and returns the result text. A tool error throws.
+      mcp: (name, args) => {
+        const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } };
+        const out = gmarkCLI(dataDir, { input: JSON.stringify(call) + "\n" }, "mcp");
+        const { result } = JSON.parse(out.trim().split("\n")[0]);
+        if (!result || result.isError) throw new Error(`${name}: ${out}`);
+        return result.content[0].text;
+      },
       stderr: () => stderr
     };
     await use(gm);

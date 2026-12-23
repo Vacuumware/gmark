@@ -32,11 +32,12 @@ var ErrInvalidID = errors.New("invalid mark ID")
 const highestName = ".highest"
 
 // Store reads and writes mark files in <data>/marks, and each mark's voice
-// notes in the folder <data>/marks/M-<n>/. Writes and deletes take an
-// exclusive flock on <data>/marks.lock, opened anew for each operation, so
-// goroutines in one process and separate processes are serialized alike.
-// Reads need no lock: files are replaced atomically, and a mark's folder is
-// complete before its mark file is published.
+// notes and previews in the folder <data>/marks/M-<n>/. Writes and deletes
+// take an exclusive flock on <data>/marks.lock, opened anew for each
+// operation, so goroutines in one process and separate processes are
+// serialized alike. Get and List take a shared flock on the same file, so a
+// reader never sees a preview without every preview proposed before it, and
+// a page that applies previews as they come ends up as a reloaded page does.
 type Store struct {
 	dir      string
 	lockPath string
@@ -191,7 +192,7 @@ func (s *Store) Create(m Mark, voices ...Upload) (*Saved, error) {
 		if err != nil {
 			return undo(err)
 		}
-		if err := s.replaceFile(s.dir, m.ID+".json", append(data, '\n')); err != nil {
+		if err := s.replaceFile(s.dir, tempName(m.ID+".json"), m.ID+".json", append(data, '\n')); err != nil {
 			return undo(err)
 		}
 		saved = built
@@ -228,24 +229,53 @@ func (s *Store) removeNewFolder(folder string, names []string) error {
 }
 
 // Get returns the mark with the given ID, with its voice notes and previews.
+// It reads under the lock (see Store).
 func (s *Store) Get(id string) (*Saved, error) {
 	if _, err := ParseID(id); err != nil {
 		return nil, err
 	}
-	m, err := s.read(id + ".json")
-	if errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(s.dir); errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
+	var saved *Saved
+	err := s.withReadLock(func() error {
+		m, err := s.read(id + ".json")
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %s", ErrNotFound, id)
+		}
+		if err != nil {
+			return err
+		}
+		saved, err = s.withAttachments(m)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return s.withAttachments(m)
+	return saved, nil
 }
 
 // List returns the marks whose url equals url exactly, or all marks if url
 // is empty, ordered by number, each with its voice notes and previews.
-// Folders without a mark file are ignored.
+// Folders without a mark file are ignored. It reads under the lock (see
+// Store).
 func (s *Store) List(url string) ([]*Saved, error) {
+	if _, err := os.Stat(s.dir); errors.Is(err, fs.ErrNotExist) {
+		return []*Saved{}, nil
+	}
+	var list []*Saved
+	err := s.withReadLock(func() error {
+		var err error
+		list, err = s.list(url)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func (s *Store) list(url string) ([]*Saved, error) {
 	entries, err := os.ReadDir(s.dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return []*Saved{}, nil
@@ -400,18 +430,21 @@ func (s *Store) readHighest() (int, bool, error) {
 }
 
 func (s *Store) writeHighest(n int) error {
-	if err := s.replaceFile(s.dir, highestName, []byte(strconv.Itoa(n)+"\n")); err != nil {
+	if err := s.replaceFile(s.dir, tempName(highestName), highestName, []byte(strconv.Itoa(n)+"\n")); err != nil {
 		return err
 	}
 	return syncDir(s.dir)
 }
 
-// replaceFile replaces name in dir atomically: it writes .<name>.tmp, fsyncs
-// it, and renames it over name. The caller fsyncs dir. Callers hold the
-// lock, so the fixed temporary name is never shared; a temporary file left
-// by a crash is simply replaced.
-func (s *Store) replaceFile(dir, name string, data []byte) error {
-	tmp := filepath.Join(dir, "."+strings.TrimPrefix(name, ".")+".tmp")
+// tempName returns .<name>.tmp, the temporary file used to write name.
+func tempName(name string) string { return "." + strings.TrimPrefix(name, ".") + ".tmp" }
+
+// replaceFile replaces name in dir atomically: it writes the temporary file
+// tmpName in dir, fsyncs it, and renames it over name. The caller fsyncs dir.
+// Callers hold the lock, so the fixed temporary name is never shared; a
+// temporary file left by a crash is simply replaced.
+func (s *Store) replaceFile(dir, tmpName, name string, data []byte) error {
+	tmp := filepath.Join(dir, tmpName)
 	if err := failpoint("write:" + name); err != nil {
 		return fmt.Errorf("cannot write temporary file %s: %v", tmp, err)
 	}
@@ -438,15 +471,22 @@ func (s *Store) replaceFile(dir, name string, data []byte) error {
 }
 
 // withLock runs fn while holding an exclusive flock on the lock file.
-// Closing the file releases the lock.
-func (s *Store) withLock(fn func() error) error {
+func (s *Store) withLock(fn func() error) error { return s.lock(syscall.LOCK_EX, fn) }
+
+// withReadLock runs fn while holding a shared flock on the lock file, so
+// readers wait for any writer but not for each other.
+func (s *Store) withReadLock(fn func() error) error { return s.lock(syscall.LOCK_SH, fn) }
+
+// lock runs fn while holding a flock of kind how on the lock file. Closing
+// the file releases the lock.
+func (s *Store) lock(how int, fn func() error) error {
 	f, err := os.OpenFile(s.lockPath, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return fmt.Errorf("cannot open lock file: %v", err)
 	}
 	defer f.Close()
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		err = syscall.Flock(int(f.Fd()), how)
 		if err != syscall.EINTR {
 			break
 		}

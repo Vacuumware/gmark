@@ -104,6 +104,16 @@ async function mouseDrag(page, from, to) {
 
 const storedToken = (page) => page.evaluate(() => localStorage.getItem("gmark.token"));
 
+// setVisible makes the page report itself visible or hidden, as when its tab
+// is in the background, and tells listeners. Polling runs only while it is
+// visible.
+function setVisible(page, visible) {
+  return page.evaluate((v) => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (v ? "visible" : "hidden") });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, visible);
+}
+
 // look returns the computed colours and text of an overlay control.
 function look(locator) {
   return locator.evaluate((el) => {
@@ -1201,8 +1211,10 @@ test.describe("voice notes on a draft", () => {
     expect(await overlayState(page)).toBe("draft");
     await expect(draftOutline(page)).toBeVisible();
     await expect(message(page)).toHaveText(NOT_CONFIRMED);
-    await expect(badges(page)).toHaveCount(0);
     expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
+    // The next poll shows the mark the save made, next to the draft.
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(await overlayState(page)).toBe("draft");
   });
 
   test("a recording over 50 MiB is dropped in the browser and the draft still works", async ({ page, gm }) => {
@@ -1317,19 +1329,64 @@ function fail500(page, gm, path, method, forward) {
   });
 }
 
-// holdReloadAfterSave lets the page's first GET /marks through, then reads
-// the server's answer to the second one (the reload after a save) at once
-// but holds it back until release is called. held resolves once it is held.
+// holdReloadAfterSave lets GET /marks through until a mark is posted, then
+// reads the server's answer to the next one (the reload after the save, or
+// a poll sent while saving) at once but holds it back until release is
+// called. held resolves once it is held.
 function holdReloadAfterSave(page, gm) {
   let release;
   let onHeld;
   const released = new Promise((resolve) => (release = resolve));
   const held = new Promise((resolve) => (onHeld = resolve));
-  let lists = 0;
+  let posted = false;
+  let holding = false;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && r.url() === `${gm.base}/marks`) posted = true;
+  });
   const route = page.route(
     (url) => url.href.startsWith(`${gm.base}/marks?`),
     async (r) => {
-      if (r.request().method() !== "GET" || ++lists !== 2) return r.continue();
+      if (r.request().method() !== "GET" || !posted || holding) return r.continue();
+      holding = true;
+      const response = await r.fetch();
+      onHeld();
+      await released;
+      await r.fulfill({ response }).catch(() => {});
+    }
+  );
+  return route.then(() => ({ held, release }));
+}
+
+// trackLists counts the GET /marks requests the page sends, and the most
+// that were in flight at once.
+function trackLists(page, gm) {
+  const lists = { sent: 0, inFlight: 0, maxInFlight: 0 };
+  const isList = (r) => r.method() === "GET" && r.url().startsWith(`${gm.base}/marks?`);
+  page.on("request", (r) => {
+    if (!isList(r)) return;
+    lists.sent++;
+    lists.inFlight++;
+    lists.maxInFlight = Math.max(lists.maxInFlight, lists.inFlight);
+  });
+  const done = (r) => isList(r) && lists.inFlight--;
+  page.on("requestfinished", done);
+  page.on("requestfailed", done);
+  return lists;
+}
+
+// holdNextList reads the server's answer to the next GET /marks at once but
+// holds it back until release is called. held resolves once it is held.
+function holdNextList(page, gm) {
+  let release;
+  let onHeld;
+  const released = new Promise((resolve) => (release = resolve));
+  const held = new Promise((resolve) => (onHeld = resolve));
+  let holding = false;
+  const route = page.route(
+    (url) => url.href.startsWith(`${gm.base}/marks?`),
+    async (r) => {
+      if (r.request().method() !== "GET" || holding) return r.continue();
+      holding = true;
       const response = await r.fetch();
       onHeld();
       await released;
@@ -1758,9 +1815,10 @@ test("requests carry X-Gmark-Token and never put the token in a URL", async ({ p
   await waitForMarks(gm, 1);
   await waitIdle(page);
 
-  // The load, the save, and the reload after saving.
+  // The load, the save, and the reload after saving, plus any polls.
   const toMarks = () => requests.filter((r) => r.url().startsWith(`${gm.base}/marks`) && r.method() !== "OPTIONS");
-  await expect.poll(() => toMarks().map((r) => r.method()).sort()).toEqual(["GET", "GET", "POST"]);
+  await expect.poll(() => toMarks().filter((r) => r.method() === "GET").length).toBeGreaterThanOrEqual(2);
+  expect(toMarks().filter((r) => r.method() !== "GET").map((r) => r.method())).toEqual(["POST"]);
   for (const r of toMarks()) {
     expect(await r.headerValue("x-gmark-token")).toBe(gm.token);
   }
@@ -1772,6 +1830,8 @@ test("requests carry X-Gmark-Token and never put the token in a URL", async ({ p
 
 test("a 401 turns the overlay off and clears the stored token", async ({ page, gm }) => {
   await open(page, gm);
+  // No poll can meet the 401 before the save does.
+  await setVisible(page, false);
   gm.rotate();
   await arm(page);
   await page.mouse.click(...Object.values(await center(page, "#target")));
@@ -1903,7 +1963,9 @@ test.describe("without a required token", () => {
     await waitIdle(page);
     await expect(badges(page)).toHaveText(["1"]);
 
-    await expect.poll(() => requests.map((r) => r.method()).sort()).toEqual(["GET", "GET", "POST"]);
+    // The load, the save, and the reload after saving, plus any polls.
+    await expect.poll(() => requests.filter((r) => r.method() === "GET").length).toBeGreaterThanOrEqual(2);
+    expect(requests.filter((r) => r.method() !== "GET").map((r) => r.method())).toEqual(["POST"]);
     for (const r of requests) {
       expect(await r.headerValue("x-gmark-token")).toBeNull();
     }
@@ -1943,5 +2005,528 @@ test.describe("without a required token", () => {
       expect(m.element.selector).toBe("#target");
       expect(await page.evaluate(() => window.targetClicks)).toBe(0);
     });
+  });
+});
+
+// --- agent previews and polling (0002 spec §6.3, §6.7, §6.8, §6.9) ---
+
+const GREEN = "rgb(0, 128, 0)";
+const PREVIEW_RED = "rgb(255, 0, 0)";
+
+const targetBackground = (page) =>
+  page.evaluate(() => getComputedStyle(document.getElementById("target")).backgroundColor);
+
+// previewStyles returns the data-gmark-preview names of the preview <style>
+// elements in the document, in document order.
+const previewStyles = (page) =>
+  page.evaluate(() =>
+    Array.from(document.querySelectorAll("style[data-gmark-preview]")).map((s) => s.getAttribute("data-gmark-preview"))
+  );
+
+// propose stores a proposal through MCP, as an agent would.
+function propose(gm, id, summary, { css = "", script = "" } = {}) {
+  return JSON.parse(gm.mcp("propose_preview", { id, summary, css, script }));
+}
+
+// twoMarks saves M-1 on #target and M-2 as a box over #area.
+async function twoMarks(page, gm) {
+  await savedMark(page, gm);
+  await arm(page);
+  await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+  await confirm(page);
+  await waitForMarks(gm, 2);
+  await waitIdle(page);
+  await expect(badges(page)).toHaveText(["1", "2"]);
+}
+
+test.describe("agent previews", () => {
+  test("a preview proposed while the page is open appears within 3 seconds, without a reload", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await page.evaluate(() => (window.sameLoad = true));
+    await openMenu(page);
+    await expect(panel(page)).toContainText("No previews");
+
+    const p = propose(gm, "M-1", "Make the Choose Pro button green", { css: "#target { background: green; }" });
+    expect(p).toMatchObject({ schema_version: 1, number: 1, order: 1 });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+    expect(await previewStyles(page)).toEqual(["M-1/1"]);
+    const style = await page.evaluate(() => {
+      const s = document.querySelector("style[data-gmark-preview]");
+      return { inHead: s.parentNode === document.head, last: document.head.lastElementChild === s, css: s.textContent };
+    });
+    expect(style).toEqual({ inHead: true, last: true, css: "#target { background: green; }" });
+    expect(await page.evaluate(() => window.sameLoad)).toBe(true);
+
+    // The open menu lists the new proposal.
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["1. Make the Choose Pro button green"]);
+    expect(await overlayState(page)).toBe("menu");
+  });
+
+  test("after a reload all previews are reapplied in order, each once", async ({ page, gm }) => {
+    await twoMarks(page, gm);
+    const run = (name) => `window.gmRuns = (window.gmRuns || []).concat(${JSON.stringify(name)});`;
+    propose(gm, "M-2", "a", { css: "#target { background: green; }", script: run("M-2/1") });
+    propose(gm, "M-1", "b", { script: run("M-1/1") });
+    propose(gm, "M-2", "c", { css: "#target { color: red; }" });
+
+    const check = async () => {
+      await expect.poll(() => page.evaluate(() => window.gmRuns)).toEqual(["M-2/1", "M-1/1"]);
+      await expect.poll(() => previewStyles(page)).toEqual(["M-2/1", "M-2/2"]);
+      // Later polls apply nothing again.
+      await page.waitForTimeout(2500);
+      expect(await page.evaluate(() => window.gmRuns)).toEqual(["M-2/1", "M-1/1"]);
+      expect(await previewStyles(page)).toEqual(["M-2/1", "M-2/2"]);
+      expect(await targetBackground(page)).toBe(GREEN);
+    };
+    await check();
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await check();
+  });
+
+  for (const kind of ["css", "script"]) {
+    test(`conflicting ${kind} proposals on different marks look the same live and after a reload`, async ({ page, gm }) => {
+      await twoMarks(page, gm);
+      const change = (colour) =>
+        kind === "css"
+          ? { css: `#target { background: ${colour}; }` }
+          : { script: `document.getElementById("target").style.background = "${colour}";` };
+      propose(gm, "M-2", "Make it green", change("green"));
+      await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+      propose(gm, "M-1", "Make it red", change("red"));
+      await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(PREVIEW_RED);
+      await page.waitForTimeout(2500);
+      expect(await targetBackground(page)).toBe(PREVIEW_RED);
+
+      // After a reload both come in one reply, and order wins over mark number.
+      await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+      await expect.poll(() => targetBackground(page)).toBe(PREVIEW_RED);
+      await page.waitForTimeout(500);
+      expect(await targetBackground(page)).toBe(PREVIEW_RED);
+    });
+  }
+
+  test("deleting the mark from its menu removes its CSS previews at once", async ({ page, gm }) => {
+    await twoMarks(page, gm);
+    const before = await targetBackground(page);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    propose(gm, "M-2", "red text", { css: "#target { color: red; }" });
+    await expect.poll(() => previewStyles(page)).toEqual(["M-1/1", "M-2/1"]);
+    await expect.poll(() => targetBackground(page)).toBe(GREEN);
+
+    await openMenu(page, false, 0);
+    await bin(page).click();
+    await bin(page).click();
+    await waitIdle(page);
+    expect(await previewStyles(page)).toEqual(["M-2/1"]);
+    expect(await targetBackground(page)).toBe(before);
+    await expect(message(page)).toBeHidden();
+    await expect(badges(page)).toHaveText(["2"]);
+  });
+
+  test("a script preview asks for a reload when its mark is deleted", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "Rename the button", { script: 'document.getElementById("target").textContent = "Go Pro";' });
+    await expect(page.locator("#target")).toHaveText("Go Pro");
+
+    gm.mcp("delete_mark", { id: "M-1" });
+    await expect(message(page)).toHaveText("reload to remove the preview of M-1");
+    await expect(badges(page)).toHaveCount(0);
+    // gmark never reloads the page by itself.
+    await expect(page.locator("#target")).toHaveText("Go Pro");
+  });
+
+  test("a failing script shows a message, and the overlay keeps working", async ({ page, gm }) => {
+    const warnings = [];
+    page.on("console", (m) => m.type() === "warning" && warnings.push(m.text()));
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    propose(gm, "M-1", "broken", { script: "throw new Error('boom')" });
+    await expect(message(page)).toHaveText("preview M-1/2 failed");
+    expect(warnings.some((w) => w.startsWith("gmark: preview M-1/2 failed"))).toBe(true);
+    expect(await targetBackground(page)).toBe(GREEN);
+
+    await arm(page);
+    await mouseDrag(page, { x: 45, y: 265 }, { x: 250, y: 330 });
+    await confirm(page);
+    await waitForMarks(gm, 2);
+    await waitIdle(page);
+    await expect(badges(page)).toHaveText(["1", "2"]);
+  });
+});
+
+test.describe("polling", () => {
+  test("polls every 2 seconds while visible, and stops while the page is hidden", async ({ page, gm }) => {
+    const lists = [];
+    page.on("request", (r) => r.method() === "GET" && r.url().startsWith(`${gm.base}/marks?`) && lists.push(r));
+    await open(page, gm);
+    await page.waitForTimeout(4500);
+    expect(lists.length).toBeGreaterThanOrEqual(3); // the load and two polls
+
+    await setVisible(page, false);
+    await page.waitForTimeout(300); // a poll already sent may still finish
+    const hidden = lists.length;
+    await page.waitForTimeout(4500);
+    expect(lists.length).toBe(hidden);
+
+    // Showing the page polls at once.
+    await setVisible(page, true);
+    await expect.poll(() => lists.length, { timeout: 1000 }).toBeGreaterThan(hidden);
+  });
+
+  test("a slow first load is not overtaken by polls, and its previews apply", async ({ context, gm }) => {
+    await savedMark(await context.newPage(), gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    const page = await context.newPage();
+    const lists = trackLists(page, gm);
+    const hold = await holdNextList(page, gm);
+    await page.goto(gm.url("index.html", gm.token));
+    await hold.held;
+    await page.waitForTimeout(4500); // two poll intervals
+    expect(lists.sent).toBe(1);
+    hold.release();
+    await expect.poll(() => targetBackground(page)).toBe(GREEN);
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(lists.maxInFlight).toBe(1);
+  });
+
+  test("a load answered after client-side navigation does not apply the old page's previews", async ({ context, gm }) => {
+    await savedMark(await context.newPage(), gm);
+    propose(gm, "M-1", "green", {
+      css: "#target { background: green; }",
+      script: "window.gmRuns = (window.gmRuns || 0) + 1;"
+    });
+    const page = await context.newPage();
+    const hold = await holdNextList(page, gm);
+    await page.goto(gm.url("index.html", gm.token));
+    await hold.held;
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    hold.release();
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmRuns)).toBeUndefined();
+    expect(await previewStyles(page)).toEqual([]);
+    await expect(badges(page)).toHaveCount(0);
+
+    // Back on the mark's page, the next poll applies its previews.
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect.poll(() => page.evaluate(() => window.gmRuns), { timeout: 3000 }).toBe(1);
+    expect(await previewStyles(page)).toEqual(["M-1/1"]);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+
+  test("previews hide on another page and come back in order on return, without a reload", async ({ page, gm }) => {
+    await twoMarks(page, gm);
+    propose(gm, "M-2", "green", {
+      css: "#target { background: green; }",
+      script: "window.gmRuns = (window.gmRuns || 0) + 1;"
+    });
+    propose(gm, "M-1", "red", { css: "#target { background: red; }" });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(PREVIEW_RED);
+    expect(await previewStyles(page)).toEqual(["M-2/1", "M-1/1"]);
+    await page.evaluate(() => (window.sameLoad = true));
+
+    // Page B: a poll for B hides A's marks and previews without deleting them.
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual([]);
+    await expect(badges(page)).toHaveCount(0);
+    await page.waitForTimeout(2500);
+    await expect(message(page)).toBeHidden();
+
+    // Back on A, the styles return in proposal order and scripts do not rerun.
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-2/1", "M-1/1"]);
+    expect(await targetBackground(page)).toBe(PREVIEW_RED);
+    await expect(badges(page)).toHaveText(["1", "2"]);
+    expect(await page.evaluate(() => [window.gmRuns, window.sameLoad])).toEqual([1, true]);
+
+    // The previews are still removed when their mark is deleted.
+    gm.mcp("delete_mark", { id: "M-1" });
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-2/1"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+  });
+
+  test("a style removed by a later proposal's script stays removed through polls and navigation", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+    propose(gm, "M-1", "undo green", {
+      script:
+        'window.gmRuns = (window.gmRuns || 0) + 1; document.querySelector(\'style[data-gmark-preview="M-1/1"]\').remove();'
+    });
+    await expect.poll(() => page.evaluate(() => window.gmRuns), { timeout: 3000 }).toBe(1);
+    expect(await previewStyles(page)).toEqual([]);
+    expect(await targetBackground(page)).toBe(WHITE);
+
+    // Later polls on the same page keep the script's change.
+    await page.waitForTimeout(4500);
+    expect(await previewStyles(page)).toEqual([]);
+    expect(await targetBackground(page)).toBe(WHITE);
+
+    // So does a trip to another page and back.
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    await page.waitForTimeout(2500);
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect(badges(page)).toHaveText(["1"], { timeout: 3000 });
+    await page.waitForTimeout(2500);
+    expect(await previewStyles(page)).toEqual([]);
+    expect(await targetBackground(page)).toBe(WHITE);
+    expect(await page.evaluate(() => window.gmRuns)).toBe(1);
+  });
+
+  for (const failure of ["a 500", "a network error"]) {
+    test(`previews and marks leave with the page even when the next page's marks fail to load with ${failure}`, async ({ page, gm }) => {
+      await twoMarks(page, gm);
+      propose(gm, "M-2", "green", {
+        css: "#target { background: green; }",
+        script: "window.gmRuns = (window.gmRuns || 0) + 1;"
+      });
+      propose(gm, "M-1", "red", { css: "#target { background: red; }" });
+      await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(PREVIEW_RED);
+
+      let failing = true;
+      await page.route(
+        (url) => url.href.startsWith(`${gm.base}/marks?`),
+        (r) => {
+          if (!failing || r.request().method() !== "GET") return r.continue();
+          return failure === "a 500" ? r.fulfill({ status: 500, body: "" }) : r.abort();
+        }
+      );
+      await page.evaluate(() => history.pushState(null, "", "/other.html"));
+      expect(await previewStyles(page)).toEqual([]);
+      expect(await targetBackground(page)).toBe(WHITE);
+      await expect(badges(page)).toHaveCount(0);
+      await page.waitForTimeout(2500);
+      expect(await previewStyles(page)).toEqual([]);
+      await expect(badges(page)).toHaveCount(0);
+
+      // Back on A, once the server answers again, everything returns in
+      // order, and the script does not rerun.
+      failing = false;
+      await page.evaluate(() => history.pushState(null, "", "/index.html"));
+      await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-2/1", "M-1/1"]);
+      expect(await targetBackground(page)).toBe(PREVIEW_RED);
+      await expect(badges(page)).toHaveText(["1", "2"]);
+      expect(await page.evaluate(() => window.gmRuns)).toBe(1);
+    });
+  }
+
+  test("a load for another page answered after returning does not remove the page's previews", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+
+    const hold = await holdNextList(page, gm);
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    await hold.held;
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    hold.release();
+    await page.waitForTimeout(2500);
+    expect(await previewStyles(page)).toEqual(["M-1/1"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+
+  test("a preview script that navigates stops the batch until the page is back", async ({ context, gm }) => {
+    await savedMark(await context.newPage(), gm);
+    propose(gm, "M-1", "leave", {
+      script: 'window.gmFirst = (window.gmFirst || 0) + 1; history.pushState(null, "", "/other.html");'
+    });
+    propose(gm, "M-1", "green", {
+      css: "#target { background: green; }",
+      script: "window.gmSecond = (window.gmSecond || 0) + 1;"
+    });
+    const page = await context.newPage();
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.goto(gm.url("index.html", gm.token))]);
+    await expect.poll(() => page.evaluate(() => window.gmFirst)).toBe(1);
+    expect(await page.evaluate(() => location.pathname)).toBe("/other.html");
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmSecond)).toBeUndefined();
+    expect(await previewStyles(page)).toEqual([]);
+    await expect(badges(page)).toHaveCount(0);
+
+    // Back on A, the second proposal applies once and the first does not rerun.
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect.poll(() => page.evaluate(() => window.gmSecond), { timeout: 3000 }).toBe(1);
+    expect(await previewStyles(page)).toEqual(["M-1/2"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(await page.evaluate(() => window.gmFirst)).toBe(1);
+  });
+
+  test("a 401 for a page left behind does not clear the token or turn the overlay off", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+
+    // Hold the next load for A and answer it with a 401 once the page is on B.
+    let release;
+    let onHeld;
+    const released = new Promise((resolve) => (release = resolve));
+    const held = new Promise((resolve) => (onHeld = resolve));
+    let holding = false;
+    await page.route(
+      (url) => url.href.startsWith(`${gm.base}/marks?`),
+      async (r) => {
+        if (r.request().method() !== "GET" || holding) return r.continue();
+        holding = true;
+        onHeld();
+        await released;
+        await r.fulfill({ status: 401, body: "" }).catch(() => {});
+      }
+    );
+    await held;
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    const late = page.waitForResponse((r) => isMarksList(gm)(r) && r.status() === 401);
+    release();
+    await late;
+    await page.waitForTimeout(2500);
+    expect(await storedToken(page)).toBe(gm.token);
+    await expect(button(page)).toBeVisible();
+
+    // Back on A, the mark and its preview return without a reload.
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-1/1"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+
+  test("a load held across a trip away and back does not apply a preview of a mark deleted meanwhile", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    // Hold the first reply that holds the proposal. Only one load is in
+    // flight at a time, so no other reply can apply it first.
+    let release;
+    let onHeld;
+    const released = new Promise((resolve) => (release = resolve));
+    const held = new Promise((resolve) => (onHeld = resolve));
+    let holding = false;
+    await page.route(
+      (url) => url.href.startsWith(`${gm.base}/marks?`),
+      async (r) => {
+        if (r.request().method() !== "GET") return r.continue();
+        const response = await r.fetch();
+        if (!holding && (await response.text()).includes("gmStale")) {
+          holding = true;
+          onHeld();
+          await released;
+        }
+        await r.fulfill({ response }).catch(() => {});
+      }
+    );
+    propose(gm, "M-1", "stale", {
+      css: "#target { background: green; }",
+      script: "window.gmStale = true;"
+    });
+    await held;
+
+    await page.evaluate(() => history.pushState(null, "", "/other.html"));
+    gm.mcp("delete_mark", { id: "M-1" });
+    await page.evaluate(() => history.pushState(null, "", "/index.html"));
+    release();
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmStale)).toBeUndefined();
+    expect(await previewStyles(page)).toEqual([]);
+    await expect(badges(page)).toHaveCount(0);
+  });
+
+  test("the reload after a save waits for a slow load, then shows the new mark", async ({ page, gm }) => {
+    await open(page, gm);
+    const lists = trackLists(page, gm);
+    const { held, release } = await holdReloadAfterSave(page, gm);
+    await arm(page);
+    const c = await center(page, "#target");
+    await page.mouse.click(c.x, c.y);
+    await confirm(page);
+    await held;
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    const sent = lists.sent;
+    await page.waitForTimeout(4500);
+    expect(lists.sent).toBe(sent);
+    release();
+    await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+    await expect(badges(page)).toHaveText(["1"]);
+    expect(lists.maxInFlight).toBe(1);
+  });
+
+  test("a mark deleted through MCP disappears without a reload, with its previews", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => targetBackground(page)).toBe(GREEN);
+    await page.evaluate(() => (window.sameLoad = true));
+
+    gm.mcp("delete_mark", { id: "M-1" });
+    await expect(badges(page)).toHaveCount(0);
+    expect(await previewStyles(page)).toEqual([]);
+    expect(await targetBackground(page)).not.toBe(GREEN);
+    expect(await page.evaluate(() => window.sameLoad)).toBe(true);
+  });
+
+  test("a mark saved elsewhere appears without a reload", async ({ page, context, gm }) => {
+    await open(page, gm);
+    const other = await context.newPage();
+    await savedMark(other, gm);
+    await expect(badges(page)).toHaveText(["1"]);
+  });
+});
+
+test.describe("recording interrupted by a poll", () => {
+  test("deleting the mark through MCP while recording in its menu stops the recording and uploads nothing", async ({ page, gm }) => {
+    await trackMedia(page);
+    await savedMark(page, gm);
+    await openMenu(page);
+    const uploads = [];
+    page.on("request", (r) => r.method() === "POST" && r.url().startsWith(`${gm.base}/marks/`) && uploads.push(r));
+    await menuRecord(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+
+    gm.mcp("delete_mark", { id: "M-1" });
+    await waitIdle(page);
+    await expect(panel(page)).toBeHidden();
+    expect(await trackStates(page)).toEqual(["ended"]);
+    await page.waitForTimeout(300);
+    expect(uploads).toHaveLength(0);
+    await expect(badges(page)).toHaveCount(0);
+  });
+
+  test("rotating the token while recording on a draft turns the overlay off at the next poll", async ({ page, gm }) => {
+    await trackMedia(page);
+    const sent = posts(page, gm);
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => page.evaluate(() => window.gmRecorders)).toBe(1);
+
+    gm.rotate();
+    await expect.poll(() => overlayState(page)).toBe("none");
+    expect(await trackStates(page)).toEqual(["ended"]);
+    await page.waitForTimeout(300);
+    expect(sent).toHaveLength(0);
+    expect(gm.entries()).toEqual([]);
+  });
+
+  test("a microphone request answered after the menu's mark was deleted starts no recording", async ({ page, gm }) => {
+    await trackMedia(page, { hold: true });
+    await savedMark(page, gm);
+    await openMenu(page);
+    await menuRecord(page).click();
+    await expect.poll(() => overlayState(page)).toBe("menu-recording");
+
+    gm.mcp("delete_mark", { id: "M-1" });
+    await waitIdle(page);
+    await page.evaluate(() => window.gmRelease());
+    await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
+    await expect.poll(() => trackStates(page)).toEqual(["ended"]);
+    expect(await page.evaluate(() => window.gmRecorders)).toBe(0);
+  });
+
+  test("a microphone request answered after a poll turned the overlay off starts no recording", async ({ page, gm }) => {
+    await trackMedia(page, { hold: true });
+    await draftOnTarget(page, gm);
+    await recordButton(page).click();
+    await expect.poll(() => overlayState(page)).toBe("recording");
+
+    gm.rotate();
+    await expect.poll(() => overlayState(page)).toBe("none");
+    await page.evaluate(() => window.gmRelease());
+    await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
+    await expect.poll(() => trackStates(page)).toEqual(["ended"]);
+    expect(await page.evaluate(() => window.gmRecorders)).toBe(0);
   });
 });

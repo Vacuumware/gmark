@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
 
+	"github.com/vacuumware/gmark/internal/config"
 	"github.com/vacuumware/gmark/internal/marks"
 )
 
@@ -106,7 +108,7 @@ var tools = []tool{
 	},
 	{
 		Name:        "get_mark",
-		Description: "Get one gmark mark by ID: page, element or box, viewport, screen, browser details, and its voice notes with the absolute path of each audio file.",
+		Description: "Get one gmark mark by ID: page, element or box, viewport, screen, browser details, its voice notes with the absolute path of each audio file, and its previews.",
 		InputSchema: idInput,
 	},
 	{
@@ -114,18 +116,47 @@ var tools = []tool{
 		Description: "Delete one gmark mark by ID, with its voice notes and previews. Its number is never reused.",
 		InputSchema: idInput,
 	},
+	{
+		Name:        "propose_preview",
+		Description: "Show a proposed visual change for a mark as a preview on the page, without changing code. css is added as a stylesheet; script runs once per page load. Previews stay until the mark is deleted. Use a new preview to change or undo an earlier one.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id": map[string]any{
+					"type":        "string",
+					"pattern":     idPattern,
+					"description": "Mark ID, such as M-7.",
+				},
+				"summary": map[string]any{
+					"type":        "string",
+					"description": "One line, at most 200 characters, shown in the mark's menu.",
+				},
+				"css": map[string]any{
+					"type":        "string",
+					"description": "A stylesheet added to the page. Prefer CSS where it is enough.",
+				},
+				"script": map[string]any{
+					"type":        "string",
+					"description": "JavaScript run once per page load. Wait for elements the page renders late.",
+				},
+			},
+			"required":             []string{"id", "summary"},
+			"additionalProperties": false,
+		},
+	},
 }
 
 // Server answers MCP requests using the mark store of one data directory.
 type Server struct {
-	store *marks.Store
+	dataDir string
+	store   *marks.Store
 }
 
 // New returns a server for the data directory dataDir. It needs no token:
 // the agent starts it as a local process, so the operating system user
 // limits access.
 func New(dataDir string) *Server {
-	return &Server{store: marks.New(dataDir)}
+	return &Server{dataDir: dataDir, store: marks.New(dataDir)}
 }
 
 // Serve reads messages from in and writes replies to out until in ends.
@@ -256,6 +287,8 @@ func (s *Server) callTool(req request) *response {
 		result = s.getMark(params.Arguments)
 	case "delete_mark":
 		result = s.deleteMark(params.Arguments)
+	case "propose_preview":
+		result = s.proposePreview(params.Arguments)
 	default:
 		return errorReply(req.ID, codeInvalidParams, "unknown tool: "+params.Name)
 	}
@@ -325,6 +358,57 @@ func (s *Server) deleteMark(args json.RawMessage) toolResult {
 		return toolError(storeMessage(id, err))
 	}
 	return toolResult{Content: []content{{Type: "text", Text: "Deleted mark " + id + "."}}}
+}
+
+// proposePreview stores a preview for a mark. Proposals are made only here,
+// never through a browser endpoint.
+func (s *Server) proposePreview(args json.RawMessage) toolResult {
+	var a struct {
+		ID      *string `json:"id"`
+		Summary *string `json:"summary"`
+		CSS     string  `json:"css"`
+		Script  string  `json:"script"`
+	}
+	if err := decodeArgs(args, &a, "id", "summary", "css", "script"); err != nil {
+		return toolError(err.Error())
+	}
+	if a.ID == nil {
+		return toolError(`missing argument "id", such as "M-7"`)
+	}
+	if _, err := marks.ParseID(*a.ID); err != nil {
+		return toolError(err.Error())
+	}
+	if a.Summary == nil {
+		return toolError(`missing argument "summary"`)
+	}
+	token, err := s.tokenForCheck()
+	if err != nil {
+		return toolError(err.Error())
+	}
+	p, err := marks.NewPreview(*a.Summary, a.CSS, a.Script, token)
+	if err != nil {
+		return toolError(err.Error())
+	}
+	stored, err := s.store.Propose(*a.ID, p)
+	if err != nil {
+		return toolError(storeMessage(*a.ID, err))
+	}
+	return jsonResult(stored)
+}
+
+// tokenForCheck returns the current token, so a proposal containing it can
+// be refused. A missing token file means there is nothing to check; any
+// other problem with it refuses the proposal, because it cannot be checked.
+func (s *Server) tokenForCheck() (string, error) {
+	token, err := config.ReadToken(s.dataDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		// ReadToken errors never include the token value.
+		return "", fmt.Errorf("cannot check the proposal for the token: %v", err)
+	}
+	return token, nil
 }
 
 func idArg(args json.RawMessage) (string, error) {

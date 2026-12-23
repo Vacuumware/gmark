@@ -167,8 +167,19 @@ func TestToolsList(t *testing.T) {
 		}
 		schemas[tool["name"].(string)] = tool["inputSchema"].(map[string]any)
 	}
-	if len(schemas) != 3 {
+	if len(schemas) != 4 {
 		t.Fatalf("tools: %v", list)
+	}
+
+	pp := schemas["propose_preview"]
+	if pp["type"] != "object" || !reflect.DeepEqual(pp["required"], []any{"id", "summary"}) || pp["additionalProperties"] != false {
+		t.Errorf("propose_preview schema: %v", pp)
+	}
+	props := pp["properties"].(map[string]any)
+	for _, name := range []string{"id", "summary", "css", "script"} {
+		if p, ok := props[name].(map[string]any); !ok || p["type"] != "string" {
+			t.Errorf("propose_preview %s: %v", name, props[name])
+		}
 	}
 
 	ls := schemas["list_marks"]

@@ -23,6 +23,7 @@
   var REQUEST_TIMEOUT = 10000;
   var UPLOAD_TIMEOUT = 600000; // requests that carry voice notes
   var TRACK_INTERVAL = 250;
+  var POLL_INTERVAL = 2000;
   var MAX_TEXT = 200; // Unicode code points
   var MAX_HTML = 2000; // Unicode code points
   var MAX_BOX_ELEMENTS = 20;
@@ -186,13 +187,33 @@
   // request that is still waiting as abandoned.
   var rec = null;
   var tracker = 0;
+  var poller = 0;
+  var loading = false; // a GET /marks is in flight
+  var reloadQueued = false; // send another GET /marks when it finishes
+  // The previews applied in this page load, by "M-7/2": {id, url, style,
+  // script, hidden, removed}. url is the page the mark belongs to. hidden
+  // means client-side navigation took the style off, so it goes back on
+  // return. They are kept until the page is unloaded, so no preview is ever
+  // applied twice, even after the overlay turns off and on again, or
+  // client-side navigation leaves the page and comes back.
+  var applied = {};
   var msgTimer = 0;
   var loadSeq = 0;
   var saveSeq = 0; // a save whose number is no longer saveSeq is ignored
+  // navSeq goes up each time the page URL is seen to change, so a load sent
+  // before a navigation is ignored even if the page has come back to its URL.
+  var navSeq = 0;
+  var lastURL = pageURL();
 
   enable();
   window.addEventListener("hashchange", enable);
   window.addEventListener("pagehide", onPageHide);
+  window.addEventListener("popstate", onNavigate);
+  // The Navigation API also reports pushState and replaceState, which fire
+  // no event of their own; without it, the tracker notices URL changes.
+  if (window.navigation && typeof window.navigation.addEventListener === "function") {
+    window.navigation.addEventListener("currententrychange", onNavigate);
+  }
 
   // --- enabling and the token ---
 
@@ -318,7 +339,9 @@
     document.documentElement.appendChild(host);
     window.addEventListener("scroll", placeMarks, { capture: true, passive: true });
     window.addEventListener("resize", placeMarks);
-    tracker = setInterval(placeMarks, TRACK_INTERVAL);
+    tracker = setInterval(track, TRACK_INTERVAL);
+    poller = setInterval(poll, POLL_INTERVAL);
+    document.addEventListener("visibilitychange", poll);
     setState("idle");
   }
 
@@ -345,6 +368,8 @@
     setState("off");
     if (!ui) return;
     clearInterval(tracker);
+    clearInterval(poller);
+    document.removeEventListener("visibilitychange", poll);
     clearTimeout(msgTimer);
     window.removeEventListener("scroll", placeMarks, { capture: true });
     window.removeEventListener("resize", placeMarks);
@@ -781,7 +806,20 @@
         }
         if (state !== "saving") return;
         if (res.status === 201) {
-          if (res.data) drawMarks(drawn.map(markOf).concat([res.data]));
+          // A load sent before the save would draw the page without the new
+          // mark; the reload below replaces it. A poll may already have
+          // drawn the new mark.
+          ignorePendingLoads();
+          if (res.data) {
+            drawMarks(
+              drawn
+                .map(markOf)
+                .filter(function (m) {
+                  return m.id !== res.data.id;
+                })
+                .concat([res.data])
+            );
+          }
           setState("idle");
           loadMarks();
           return;
@@ -956,22 +994,86 @@
     });
   }
 
+  // noteURL counts a change of the page URL since it was last looked at and
+  // reports whether there was one. On a change it takes the previous page's
+  // marks and preview styles off at once, so they never show on the new
+  // page, even if its marks fail to load. They are not deleted: the next
+  // load for their page draws them again.
+  function noteURL() {
+    var url = pageURL();
+    if (url === lastURL) return false;
+    lastURL = url;
+    navSeq++;
+    hideOtherPreviews(url);
+    if (ui) drawMarks([]);
+    return true;
+  }
+
+  // onNavigate loads the marks of the page client-side navigation went to.
+  function onNavigate() {
+    if (noteURL() && ui) loadMarks();
+  }
+
+  function track() {
+    onNavigate();
+    placeMarks();
+  }
+
+  // loadMarks fetches the page's marks, redraws them, and updates the
+  // previews. Only one request is in flight at a time: a load asked for
+  // while one is running is sent once that one finishes, so a newer request
+  // never overtakes an older one. A reply to a load sent before the page
+  // URL last changed is dropped, whatever its status, and the load sent
+  // again, so one page's previews never run on another, a 401 for a page
+  // left behind never turns the overlay off, and a reply held across a trip
+  // away and back never brings back a mark deleted in the meantime.
   function loadMarks() {
+    if (loading) {
+      reloadQueued = true;
+      return;
+    }
+    loading = true;
+    noteURL();
     var sent = token;
-    var seq = ++loadSeq;
-    request("GET", "/marks?url=" + encodeURIComponent(pageURL()), sent, null).then(
-      function (res) {
-        if (res.status === 401) {
-          reject401(sent);
-          return;
+    var seq = loadSeq;
+    var nav = navSeq;
+    var url = lastURL;
+    var finish = function () {
+      loading = false;
+      if (!reloadQueued) return;
+      reloadQueued = false;
+      if (ui) loadMarks();
+    };
+    request("GET", "/marks?url=" + encodeURIComponent(url), sent, null)
+      .then(
+        function (res) {
+          noteURL();
+          if (nav !== navSeq) {
+            reloadQueued = true;
+            return;
+          }
+          if (res.status === 401) {
+            reject401(sent);
+            return;
+          }
+          if (res.status !== 200 || !Array.isArray(res.data)) return;
+          if (seq !== loadSeq || sent !== token || !ui) return;
+          drawMarks(res.data);
+          updatePreviews(res.data, url);
+        },
+        function () {
+          // The marks stay as drawn; the next poll, load, or save tries again.
         }
-        if (res.status !== 200 || !Array.isArray(res.data)) return;
-        if (seq === loadSeq && sent === token && ui) drawMarks(res.data);
-      },
-      function () {
-        // The marks stay as drawn; the next load or save tries again.
-      }
-    );
+      )
+      .then(finish, finish);
+  }
+
+  // poll reloads the marks while the page is visible, so marks and previews
+  // added elsewhere appear without a reload. A poll is skipped while a load
+  // is still in flight.
+  function poll() {
+    if (loading || !ui || document.visibilityState !== "visible") return;
+    loadMarks();
   }
 
   // ignorePendingLoads drops the replies of loads already sent. Call it after
@@ -987,36 +1089,55 @@
     return d.mark;
   }
 
-  // drawMarks redraws the saved marks. An open menu is redrawn from its
-  // mark, or closed if its mark is gone.
+  // drawMarks shows the saved marks in list. A mark already drawn keeps its
+  // outline and badge, so a poll never takes away a tap in progress. An
+  // open menu is redrawn when its mark changed, or closed if its mark is
+  // gone.
   function drawMarks(list) {
-    ui.marks.textContent = "";
+    var old = {};
+    drawn.forEach(function (d) {
+      old[d.mark.id] = d;
+    });
+    var menuChanged = false;
     drawn = list.map(function (mark) {
-      var box = div("gmark-mark");
-      var badge = document.createElement("button");
-      badge.type = "button";
-      badge.className = "gmark-badge";
-      badge.setAttribute("aria-label", "gmark: open " + mark.id);
-      var label = document.createElement("span");
-      label.className = "gmark-badge-label";
-      label.textContent = String(mark.number);
-      badge.appendChild(label);
-      box.appendChild(badge);
-      ui.marks.appendChild(box);
-      var d = { mark: mark, box: box, badge: badge, pos: "" };
-      STOPPED_EVENTS.forEach(function (type) {
-        badge.addEventListener(type, stop, { passive: true });
-      });
-      badge.addEventListener("click", function () {
-        openMenu(d);
-      });
+      var d = old[mark.id];
+      if (!d) return newMark(mark);
+      delete old[mark.id];
+      if (menu && menu.id === mark.id && JSON.stringify(d.mark) !== JSON.stringify(mark)) menuChanged = true;
+      d.mark = mark;
       return d;
+    });
+    Object.keys(old).forEach(function (id) {
+      old[id].box.remove();
     });
     placeMarks();
     if (menu) {
-      if (drawnMark(menu.id)) renderMenu();
-      else setState("idle");
+      if (!drawnMark(menu.id)) setState("idle");
+      else if (menuChanged) renderMenu();
     }
+  }
+
+  // newMark draws the outline and badge of a saved mark.
+  function newMark(mark) {
+    var box = div("gmark-mark");
+    var badge = document.createElement("button");
+    badge.type = "button";
+    badge.className = "gmark-badge";
+    badge.setAttribute("aria-label", "gmark: open " + mark.id);
+    var label = document.createElement("span");
+    label.className = "gmark-badge-label";
+    label.textContent = String(mark.number);
+    badge.appendChild(label);
+    box.appendChild(badge);
+    ui.marks.appendChild(box);
+    var d = { mark: mark, box: box, badge: badge, pos: "" };
+    STOPPED_EVENTS.forEach(function (type) {
+      badge.addEventListener(type, stop, { passive: true });
+    });
+    badge.addEventListener("click", function () {
+      openMenu(d);
+    });
+    return d;
   }
 
   function drawnMark(id) {
@@ -1026,7 +1147,8 @@
     return null;
   }
 
-  // removeMark takes a deleted mark off the page and closes its menu.
+  // removeMark takes a deleted mark and its previews off the page and
+  // closes its menu.
   function removeMark(id) {
     ignorePendingLoads();
     var d = drawnMark(id);
@@ -1035,6 +1157,115 @@
       drawn.splice(drawn.indexOf(d), 1);
     }
     if (menu && menu.id === id) setState("idle");
+    removePreviews(id);
+  }
+
+  // --- previews ---
+
+  // updatePreviews takes the full list of marks for url from one reply.
+  // Previews of other pages, left through client-side navigation, have
+  // their styles taken off but are not removed. Previews of this page whose
+  // mark is no longer listed are removed. Then this page's previews are
+  // shown in the order the agent proposed them across all marks: styles
+  // that navigation took off are put back, and previews not yet applied in
+  // this page load are applied; a script never runs twice. A style taken
+  // off by anything else, such as a later preview's script, stays off. The
+  // server gives out orders and reads under one lock, so a reply never holds
+  // a proposal without every earlier one, and an open page ends up as a
+  // reloaded page does. A preview script that navigates stops the batch: the rest wait
+  // until the page is back on url, and the marks are loaded again.
+  function updatePreviews(list, url) {
+    var listed = {};
+    var todo = [];
+    list.forEach(function (m) {
+      listed[m.id] = true;
+      (m.previews || []).forEach(function (p) {
+        todo.push({ id: m.id, preview: p, applied: applied[m.id + "/" + p.number] });
+      });
+    });
+    hideOtherPreviews(url);
+    var gone = {};
+    Object.keys(applied).forEach(function (key) {
+      var a = applied[key];
+      if (a.url === url && !listed[a.id]) gone[a.id] = true;
+    });
+    Object.keys(gone).forEach(removePreviews);
+    todo.sort(function (a, b) {
+      return a.preview.order - b.preview.order;
+    });
+    var nav = navSeq;
+    for (var i = 0; i < todo.length; i++) {
+      var t = todo[i];
+      var a = t.applied;
+      if (!a) applyPreview(t.id, url, t.preview);
+      else if (a.hidden && !a.removed) {
+        a.hidden = false;
+        appendStyle(a.style);
+      }
+      noteURL();
+      if (nav !== navSeq) {
+        reloadQueued = true;
+        return;
+      }
+    }
+  }
+
+  // applyPreview changes the page as the agent proposed: css as one <style>
+  // at the end of the head, so later proposals win, and script run once.
+  function applyPreview(id, url, p) {
+    var key = id + "/" + p.number;
+    var a = { id: id, url: url, style: null, script: !!p.script, hidden: false, removed: false };
+    applied[key] = a;
+    if (p.css) {
+      a.style = document.createElement("style");
+      a.style.setAttribute("data-gmark-preview", key);
+      a.style.textContent = p.css;
+      appendStyle(a.style);
+    }
+    if (p.script) {
+      try {
+        new Function(p.script)();
+      } catch (e) {
+        // Also a page Content-Security-Policy that blocks it.
+        console.warn("gmark: preview " + key + " failed", e);
+        showMessage("preview " + key + " failed", 6000);
+      }
+    }
+  }
+
+  // hideOtherPreviews takes off the styles of previews that belong to a page
+  // other than url. They stay in applied, so returning to their page puts
+  // them back without running their scripts again. A style already off the
+  // page, such as one a later preview's script removed, is not marked
+  // hidden, so it stays off.
+  function hideOtherPreviews(url) {
+    Object.keys(applied).forEach(function (key) {
+      var a = applied[key];
+      if (a.url === url || !a.style || !a.style.isConnected) return;
+      a.style.remove();
+      a.hidden = true;
+    });
+  }
+
+  // appendStyle puts a preview style at the end of the head, or moves it
+  // there.
+  function appendStyle(style) {
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  // removePreviews removes the preview styles of a deleted mark. What a
+  // preview script did cannot be undone without a reload, and gmark never
+  // reloads the page by itself, so the owner is told.
+  function removePreviews(id) {
+    var scripted = false;
+    Object.keys(applied).forEach(function (key) {
+      var a = applied[key];
+      if (a.id !== id || a.removed) return;
+      a.removed = true;
+      if (a.style) a.style.remove();
+      if (a.script) scripted = true;
+    });
+    if (scripted && ui) showMessage("reload to remove the preview of " + id, 6000);
   }
 
   // --- the mark's menu ---

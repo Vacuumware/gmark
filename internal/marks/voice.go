@@ -1,7 +1,6 @@
 package marks
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -71,17 +70,6 @@ type VoiceNote struct {
 	Type   string `json:"type"`
 	Bytes  int64  `json:"bytes"`
 	Path   string `json:"path,omitempty"`
-}
-
-// Preview is one change proposed by an agent for a mark.
-type Preview struct {
-	SchemaVersion int    `json:"schema_version"`
-	Number        int    `json:"number"`
-	Order         int    `json:"order"`
-	CreatedAt     string `json:"created_at"`
-	Summary       string `json:"summary"`
-	CSS           string `json:"css"`
-	Script        string `json:"script"`
 }
 
 // Upload is a voice note written to a temporary file in the marks directory
@@ -320,33 +308,4 @@ func (s *Store) withAttachments(m *Mark) (*Saved, error) {
 	sort.Slice(saved.VoiceNotes, func(i, j int) bool { return saved.VoiceNotes[i].Number < saved.VoiceNotes[j].Number })
 	sort.Slice(saved.Previews, func(i, j int) bool { return saved.Previews[i].Number < saved.Previews[j].Number })
 	return saved, nil
-}
-
-// previewNumber returns k for a file named preview-<k>.json.
-func previewNumber(name string) (int, bool) {
-	rest, ok := strings.CutPrefix(name, "preview-")
-	if !ok {
-		return 0, false
-	}
-	if rest, ok = strings.CutSuffix(rest, ".json"); !ok {
-		return 0, false
-	}
-	return parseNumber(rest)
-}
-
-// readPreview loads one preview file. A missing file returns an error
-// wrapping fs.ErrNotExist; any other failure names the file.
-func readPreview(path string) (Preview, error) {
-	var p Preview
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return p, err
-	}
-	if err != nil {
-		return p, fmt.Errorf("cannot read preview file %s: %v", path, err)
-	}
-	if err := json.Unmarshal(data, &p); err != nil {
-		return p, fmt.Errorf("cannot parse preview file %s: %v", path, err)
-	}
-	return p, nil
 }
