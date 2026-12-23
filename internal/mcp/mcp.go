@@ -1,5 +1,6 @@
-// Package mcp offers the mark tools to agents as an MCP server over stdio:
-// newline-delimited JSON-RPC 2.0 messages, one per line.
+// Package mcp offers the mark tools to agents as an MCP server. Serve speaks
+// stdio: newline-delimited JSON-RPC 2.0 messages, one per line. Handle
+// answers one message and is shared by stdio and the HTTP transport at /mcp.
 package mcp
 
 import (
@@ -21,6 +22,11 @@ import (
 // ProtocolVersion is the MCP version offered when the client asks for one
 // this server does not support.
 const ProtocolVersion = "2025-06-18"
+
+// SupportedVersion reports whether this server speaks MCP version v.
+func SupportedVersion(v string) bool {
+	return supportedVersions[v]
+}
 
 // supportedVersions differ only in features gmark does not use, so the same
 // replies are valid for all of them. 2025-03-26 is left out because it requires
@@ -171,11 +177,11 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 			return fmt.Errorf("cannot read stdin: %v", readErr)
 		}
 		if line = bytes.TrimSpace(line); len(line) > 0 {
-			if reply := s.handle(line); reply != nil {
-				data, err := marshal(reply, "")
-				if err != nil {
-					return fmt.Errorf("cannot encode reply: %v", err)
-				}
+			data, _, err := s.Handle(line)
+			if err != nil {
+				return err
+			}
+			if data != nil {
 				if _, err := w.Write(append(data, '\n')); err != nil {
 					return fmt.Errorf("cannot write stdout: %v", err)
 				}
@@ -190,9 +196,29 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 	}
 }
 
+// Handle returns the encoded reply to one JSON-RPC message, or nil for
+// notifications and for responses sent by the client. invalid reports that
+// msg is not valid JSON or not a valid JSON-RPC request; the reply is then
+// that JSON-RPC error. err is set only when the reply cannot be encoded.
+func (s *Server) Handle(msg []byte) (reply []byte, invalid bool, err error) {
+	r := s.handle(bytes.TrimSpace(msg))
+	if r == nil {
+		return nil, false, nil
+	}
+	data, err := marshal(r, "")
+	if err != nil {
+		return nil, false, fmt.Errorf("cannot encode reply: %v", err)
+	}
+	invalid = r.Error != nil && (r.Error.Code == codeParseError || r.Error.Code == codeInvalidRequest)
+	return data, invalid, nil
+}
+
 // handle returns the reply to one message, or nil for notifications and
 // for responses sent by the client.
 func (s *Server) handle(line []byte) *response {
+	if len(line) == 0 {
+		return errorReply(nil, codeParseError, "invalid JSON")
+	}
 	if line[0] != '{' {
 		if json.Valid(line) {
 			return errorReply(nil, codeInvalidRequest, "expected a single JSON-RPC request object")
@@ -206,14 +232,24 @@ func (s *Server) handle(line []byte) *response {
 		}
 		return errorReply(nil, codeParseError, "invalid JSON")
 	}
-	if req.ID == nil || (req.Method == "" && (req.Result != nil || req.Error != nil)) {
-		// Notifications and responses from the client are never answered.
-		return nil
-	}
-	if !validID(req.ID) {
+	hasID := req.ID != nil
+	if hasID && !validID(req.ID) {
 		return errorReply(nil, codeInvalidRequest, "invalid JSON-RPC request: id must be a string or number")
 	}
-	if req.JSONRPC != "2.0" || req.Method == "" {
+	if req.JSONRPC != "2.0" {
+		return errorReply(req.ID, codeInvalidRequest, `invalid JSON-RPC request: "jsonrpc" must be "2.0"`)
+	}
+	if msg := invalidFields(req); msg != "" {
+		return errorReply(req.ID, codeInvalidRequest, "invalid JSON-RPC request: "+msg)
+	}
+	switch {
+	case req.Method != "" && !hasID && req.Result == nil && req.Error == nil:
+		// Notifications are never answered.
+		return nil
+	case req.Method == "" && hasID && (req.Result != nil) != (req.Error != nil) && req.Params == nil:
+		// Responses from the client are never answered.
+		return nil
+	case req.Method == "" || !hasID || req.Result != nil || req.Error != nil:
 		return errorReply(req.ID, codeInvalidRequest, "invalid JSON-RPC request")
 	}
 
@@ -229,6 +265,32 @@ func (s *Server) handle(line []byte) *response {
 	default:
 		return errorReply(req.ID, codeMethodNotFound, "method not found: "+req.Method)
 	}
+}
+
+// invalidFields describes the first field present with a JSON type that
+// JSON-RPC and MCP do not allow, or returns "" when all are valid.
+func invalidFields(req request) string {
+	if req.Params != nil && !isObject(req.Params) && req.Params[0] != '[' {
+		return "params must be an object or array"
+	}
+	if req.Result != nil && !isObject(req.Result) {
+		return "result must be an object"
+	}
+	if req.Error != nil {
+		var e struct {
+			Code    *int    `json:"code"`
+			Message *string `json:"message"`
+		}
+		if !isObject(req.Error) || json.Unmarshal(req.Error, &e) != nil || e.Code == nil || e.Message == nil {
+			return "error must be an object with an integer code and a string message"
+		}
+	}
+	return ""
+}
+
+// isObject reports whether raw, a decoded JSON value, is an object.
+func isObject(raw json.RawMessage) bool {
+	return raw[0] == '{'
 }
 
 // validID accepts a string or a number, as MCP requires.

@@ -112,6 +112,19 @@ func TestServeStartupNeverPrintsToken(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "[]" {
 			t.Errorf("GET /marks: status %d, body %q", resp.StatusCode, body)
 		}
+
+		req, _ = http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Gmark-Token", tok)
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "propose_preview") {
+			t.Errorf("POST /mcp: status %d, body %q", resp.StatusCode, body)
+		}
 		return nil
 	})
 
@@ -131,6 +144,9 @@ func TestServeStartupNeverPrintsToken(t *testing.T) {
 	}
 	if !strings.Contains(out, addr) || !strings.Contains(out, "gmark link") {
 		t.Fatalf("serve output should name the listen address and gmark link:\n%s", out)
+	}
+	if !strings.Contains(out, "http://"+addr+"/mcp") {
+		t.Fatalf("serve output should name the /mcp address:\n%s", out)
 	}
 	if info, err := os.Stat(filepath.Join(dir, "marks")); err != nil || !info.IsDir() {
 		t.Fatalf("marks directory not created: %v", err)

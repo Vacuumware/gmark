@@ -146,7 +146,9 @@ func serve(dataDir string, stdout, stderr io.Writer) error {
 		enable = "gmark: require_token is false: listed origins need no token\n"
 	}
 	_, err = fmt.Fprintf(stdout, "gmark: data directory %s\n"+
-		"gmark: listen address %s\n%s", dataDir, cfg.Listen, enable)
+		"gmark: listen address %s\n%s"+
+		"gmark: MCP at http://%s/mcp (send the token in the X-Gmark-Token header)\n",
+		dataDir, cfg.Listen, enable, cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("cannot write the start-up message: %v", err)
 	}

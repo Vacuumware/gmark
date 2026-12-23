@@ -1,6 +1,7 @@
 // Package httpapi serves the overlay script and the /marks endpoints, with
 // the origin check, and the token check unless require_token is false, in
-// front of every request under /marks, voice note audio included.
+// front of every request under /marks, voice note audio included. It also
+// serves the MCP tools at /mcp, which always requires the token.
 package httpapi
 
 import (
@@ -20,8 +21,15 @@ import (
 
 	"github.com/vacuumware/gmark/internal/config"
 	"github.com/vacuumware/gmark/internal/marks"
+	"github.com/vacuumware/gmark/internal/mcp"
 	"github.com/vacuumware/gmark/internal/notify"
 )
+
+// MaxMCPBodySize is the largest accepted POST /mcp body, in bytes.
+const MaxMCPBodySize = 1 << 20
+
+// MCPVersionHeader names the MCP protocol version a client negotiated.
+const MCPVersionHeader = "MCP-Protocol-Version"
 
 // MaxBodySize is the largest accepted POST /marks JSON body, and the largest
 // mark part of a multipart body, in bytes.
@@ -42,6 +50,7 @@ type handler struct {
 	origins      map[string]bool
 	requireToken bool
 	store        *marks.Store
+	mcp          *mcp.Server
 	script       []byte
 	notify       *notify.Notifier
 	log          *log.Logger
@@ -64,6 +73,7 @@ func New(dataDir string, origins []string, requireToken bool, script []byte, not
 		origins:      allowed,
 		requireToken: requireToken,
 		store:        marks.New(dataDir),
+		mcp:          mcp.New(dataDir),
 		script:       script,
 		notify:       notifier,
 		log:          logger,
@@ -76,6 +86,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveScript(w, r)
 	case r.URL.Path == "/marks" || strings.HasPrefix(r.URL.Path, "/marks/"):
 		h.serveMarks(w, r)
+	case r.URL.Path == "/mcp":
+		h.serveMCP(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "not found")
 	}
@@ -191,6 +203,60 @@ func (h *handler) serveMark(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// serveMCP offers the MCP tools over Streamable HTTP, answered by the same
+// handler as stdio. It is stateless and has no server-to-client stream, so
+// only POST is served and Mcp-Session-Id is never sent. Checks, in order:
+// no Origin header at all, even a listed one, because MCP clients are not
+// browsers and this blocks web pages and DNS rebinding (403, no CORS
+// headers); the token is always required, even when require_token is false
+// (401); POST only (405); at most 1 MiB (413); a supported
+// MCP-Protocol-Version header, if present (400).
+func (h *handler) serveMCP(w http.ResponseWriter, r *http.Request) {
+	if _, ok := r.Header["Origin"]; ok {
+		writeError(w, http.StatusForbidden, "origin not allowed")
+		return
+	}
+	if _, ok := h.checkToken(r); !ok {
+		writeError(w, http.StatusUnauthorized, "missing or wrong token")
+		return
+	}
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, "POST")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxMCPBodySize))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "body is larger than 1 MiB")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "cannot read body")
+		return
+	}
+	if v := r.Header.Values(MCPVersionHeader); len(v) > 0 && (len(v) != 1 || !mcp.SupportedVersion(v[0])) {
+		writeError(w, http.StatusBadRequest, "unsupported "+MCPVersionHeader)
+		return
+	}
+	reply, invalid, err := h.mcp.Handle(body)
+	if err != nil {
+		h.log.Printf("mcp: %v", err)
+		writeError(w, http.StatusInternalServerError, "cannot encode reply")
+		return
+	}
+	if reply == nil {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	status := http.StatusOK
+	if invalid {
+		status = http.StatusBadRequest
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(append(reply, '\n'))
+}
+
 func methodNotAllowed(w http.ResponseWriter, allow string) {
 	w.Header().Set("Allow", allow)
 	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -303,7 +369,7 @@ func (h *handler) checkToken(r *http.Request) (string, bool) {
 	current, err := config.ReadToken(h.dataDir)
 	if err != nil {
 		// ReadToken errors never include the token value.
-		h.log.Printf("rejecting mark request: %v", err)
+		h.log.Printf("rejecting request: %v", err)
 		return "", false
 	}
 	sent := r.Header.Get(TokenHeader)
