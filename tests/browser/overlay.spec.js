@@ -1527,11 +1527,19 @@ test.describe("saved-mark menu", () => {
     await expect(panel(page).locator(".gmark-list")).toHaveCount(0);
     await expect(button(page)).toBeHidden();
 
-    // The page stays usable outside the panel.
+    // A tap in the panel keeps it open and does not reach the page.
+    await panel(page).locator(".gmark-title").click();
+    expect(await overlayState(page)).toBe("menu");
+    expect(await page.evaluate(() => window.targetClicks)).toBe(0);
+
+    // A tap outside the panel closes the menu, and the page still gets it.
     await page.mouse.click(...Object.values(await center(page, "#target")));
     expect(await page.evaluate(() => window.targetClicks)).toBe(1);
-    expect(await overlayState(page)).toBe("menu");
+    await waitIdle(page);
+    await expect(panel(page)).toBeHidden();
+    await expect(button(page)).toBeVisible();
 
+    await openMenu(page);
     await closeButton(page).click();
     await waitIdle(page);
     await expect(panel(page)).toBeHidden();
@@ -1609,7 +1617,7 @@ test.describe("saved-mark menu", () => {
     expect(await page.evaluate(() => window.pageEvents)).toEqual(["keydown:Escape"]);
   });
 
-  test("close sits at the top right of the header, and the bottom row holds record and bin", async ({ page, gm }) => {
+  test("close sits at the top right of the header, and the bottom row holds the outline toggle, record, and bin", async ({ page, gm }) => {
     await savedMark(page, gm);
     await openMenu(page);
     const head = panel(page).locator(".gmark-head");
@@ -1620,7 +1628,7 @@ test.describe("saved-mark menu", () => {
     const actions = await panel(page)
       .locator(".gmark-actions > *")
       .evaluateAll((els) => els.map((e) => e.className));
-    expect(actions).toEqual(["gmark-tool gmark-mrecord", "gmark-tool gmark-bin"]);
+    expect(actions).toEqual(["gmark-tool gmark-outlines", "gmark-tool gmark-mrecord", "gmark-tool gmark-bin"]);
 
     // The close button's tap area is in the panel's top-right corner, across
     // from the heading, and above the list and the action row.
@@ -2194,10 +2202,13 @@ test.describe("saved-mark menu", () => {
     await panel(page).locator(".gmark-title").click();
     await expect(bin(page)).not.toHaveText("Delete M-1?");
     expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 44, height: 44 });
+    // A tap on the page closes the menu, which takes it back too.
     await bin(page).click();
     await page.mouse.click(...Object.values(await center(page, "#target")));
-    await expect(bin(page)).not.toHaveText("Delete M-1?");
+    await waitIdle(page);
     expect(gm.marks()).toHaveLength(1);
+    await openMenu(page);
+    await expect(bin(page)).not.toHaveText("Delete M-1?");
 
     const deletes = [];
     page.on("request", (r) => r.method() === "DELETE" && deletes.push(r));
@@ -2931,6 +2942,354 @@ test.describe("agent previews", () => {
     await expect(badges(page)).toHaveCount(0);
     expect(await previewStyleElements(page)).toEqual([]);
     expect(await targetBackground(page)).not.toBe(PREVIEW_RED);
+  });
+});
+
+// --- switching previews and outlines from the menu (0002 spec §6.6, §6.8) ---
+
+const eyes = (page) => page.locator(".gmark-eye");
+const outlinesButton = (page) => page.locator(".gmark-outlines");
+const outlines = (page) => page.locator(".gmark-mark");
+const previewsOff = (page) => page.evaluate(() => JSON.parse(sessionStorage.getItem("gmark.previewsOff") || "{}"));
+const NO_SESSION_STORAGE = "script previews can be switched only when this tab can store data";
+
+// iconFit returns a round button's size, shape, and text, and how far its
+// icon's shape lies from the button's centre.
+function iconFit(locator) {
+  return locator.evaluate((el) => {
+    const b = el.getBoundingClientRect();
+    const svg = el.querySelector("svg");
+    const shape = svg.firstElementChild.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return {
+      width: b.width,
+      height: b.height,
+      radius: s.borderTopLeftRadius,
+      display: s.display,
+      text: el.textContent,
+      hidden: svg.getAttribute("aria-hidden"),
+      shape: svg.firstElementChild.nodeName,
+      d: svg.firstElementChild.getAttribute("d"),
+      dx: shape.x + shape.width / 2 - (b.x + b.width / 2),
+      dy: shape.y + shape.height / 2 - (b.y + b.height / 2)
+    };
+  });
+}
+
+function expectCentred(fit) {
+  expect(Math.abs(fit.dx)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(fit.dy)).toBeLessThanOrEqual(0.5);
+}
+
+// recordViolations collects the page's Content-Security-Policy violations.
+function recordViolations(page) {
+  return page.addInitScript(() => {
+    window.gmViolations = [];
+    document.addEventListener("securitypolicyviolation", (e) => {
+      window.gmViolations.push(`${e.effectiveDirective} ${e.blockedURI}`);
+    });
+  });
+}
+
+test.describe("switching previews and outlines", () => {
+  test("each preview row has a centred round eye that switches a CSS preview off and on at once, in order", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await page.evaluate(() => (window.sameLoad = true));
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    propose(gm, "M-1", "red", { css: "#target { background: red; }" });
+    propose(gm, "M-1", "red text", { css: "#target { color: red; }" });
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-1/1", "M-1/2", "M-1/3"]);
+    await openMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText(["1. green", "2. red", "3. red text"]);
+    await expect(eyes(page)).toHaveCount(3);
+    for (const k of [1, 2, 3]) {
+      await expect(eyes(page).nth(k - 1)).toHaveAccessibleName(`gmark: hide preview ${k} of M-1`);
+      await expect(eyes(page).nth(k - 1)).toHaveAttribute("aria-pressed", "false");
+    }
+    const on = await iconFit(eyes(page).nth(1));
+    // The same circle as the play button; as a flex item of its row, its
+    // inline-flex is computed as flex.
+    expect(on).toMatchObject({ width: 32, height: 32, radius: "50%", display: "flex", text: "", hidden: "true", shape: "path" });
+    expect(on.d).not.toContain("M3 3l18 18");
+    expectCentred(on);
+
+    // Off: only that preview's style leaves, and nothing reaches the page.
+    await eyes(page).nth(1).click();
+    await expect(eyes(page).nth(1)).toHaveAttribute("aria-pressed", "true");
+    await expect(eyes(page).nth(1)).toHaveAccessibleName("gmark: show preview 2 of M-1");
+    expect(await previewStyles(page)).toEqual(["M-1/1", "M-1/3"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+    expect(await previewsOff(page)).toEqual({ "M-1:2": gm.url() });
+    const off = await iconFit(eyes(page).nth(1));
+    expect(off.d).toContain("M3 3l18 18");
+    expectCentred(off);
+    expect(await look(eyes(page).nth(1))).toMatchObject({ borderStyle: "dashed", color: "rgb(140, 149, 159)" });
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+
+    // Polls and a new proposal do not switch it back on.
+    propose(gm, "M-1", "blue text", { css: "#target { color: blue; }" });
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-1/1", "M-1/3", "M-1/4"]);
+    await page.waitForTimeout(2500);
+    expect(await previewStyles(page)).toEqual(["M-1/1", "M-1/3", "M-1/4"]);
+    await expect(eyes(page)).toHaveCount(4);
+    await expect(eyes(page).nth(1)).toHaveAttribute("aria-pressed", "true");
+
+    // On again, it goes back to its place in the proposal order.
+    await eyes(page).nth(1).click();
+    await expect(eyes(page).nth(1)).toHaveAttribute("aria-pressed", "false");
+    expect(await previewStyles(page)).toEqual(["M-1/1", "M-1/2", "M-1/3", "M-1/4"]);
+    expect(await targetBackground(page)).toBe(PREVIEW_RED);
+    expect(await previewsOff(page)).toEqual({});
+    expect(await page.evaluate(() => window.sameLoad)).toBe(true);
+
+    // A preview switched off stays off after a reload of the tab.
+    await eyes(page).nth(0).click();
+    expect(await previewStyles(page)).toEqual(["M-1/2", "M-1/3", "M-1/4"]);
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await expect.poll(() => previewStyles(page)).toEqual(["M-1/2", "M-1/3", "M-1/4"]);
+    await openMenu(page);
+    await expect(eyes(page).nth(0)).toHaveAttribute("aria-pressed", "true");
+    // Switched on after the reload, it is applied for the first time, in order.
+    await eyes(page).nth(0).click();
+    expect(await previewStyles(page)).toEqual(["M-1/1", "M-1/2", "M-1/3", "M-1/4"]);
+    await eyes(page).nth(2).click();
+    expect(await previewsOff(page)).toEqual({ "M-1:3": gm.url() });
+
+    // Deleting the mark forgets its switched-off previews.
+    await bin(page).click();
+    await bin(page).click();
+    await waitIdle(page);
+    expect(await previewsOff(page)).toEqual({});
+  });
+
+  test("a CSS preview switched back on returns to its place without moving the page's own sheets", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    propose(gm, "M-1", "red", { css: "#target { background: red; }" });
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-1/1", "M-1/2"]);
+    const BLUE = "rgb(0, 0, 255)";
+    await page.evaluate(() => {
+      const host = new CSSStyleSheet();
+      host.replaceSync("#target { background: blue; }");
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, host];
+    });
+    const sheets = () => page.evaluate(() => document.adoptedStyleSheets.map((s) => s.gmarkPreview || "host"));
+    expect(await sheets()).toEqual(["M-1/1", "M-1/2", "host"]);
+    expect(await targetBackground(page)).toBe(BLUE);
+    await openMenu(page);
+
+    for (const k of [1, 0]) {
+      await eyes(page).nth(k).click();
+      await expect(eyes(page).nth(k)).toHaveAttribute("aria-pressed", "true");
+      await eyes(page).nth(k).click();
+      await expect(eyes(page).nth(k)).toHaveAttribute("aria-pressed", "false");
+      expect(await sheets()).toEqual(["M-1/1", "M-1/2", "host"]);
+      expect(await targetBackground(page)).toBe(BLUE);
+    }
+  });
+
+  test("a CSS preview switched on while a script preview loads keeps its place when the batch goes on", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "slow", { script: "window.gmSlowRan = true;" });
+    propose(gm, "M-1", "red", { css: "#target { background: red; }" });
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-1/2", "M-1/3"]);
+    await openMenu(page);
+    await eyes(page).nth(2).click();
+    expect(await previewStyles(page)).toEqual(["M-1/2"]);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+
+    // Hold the script, so the batch after the reload waits before preview 2.
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    await page.route(
+      (url) => url.href.startsWith(`${gm.base}/preview/`),
+      async (r) => {
+        await held;
+        await r.continue().catch(() => {});
+      }
+    );
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await openMenu(page);
+    await eyes(page).nth(2).click();
+    await expect(eyes(page).nth(2)).toHaveAttribute("aria-pressed", "false");
+    expect(await previewStyles(page)).toEqual(["M-1/3"]);
+    expect(await page.evaluate(() => window.gmSlowRan)).toBeUndefined();
+
+    release();
+    await expect.poll(() => page.evaluate(() => window.gmSlowRan), { timeout: 5000 }).toBe(true);
+    await expect.poll(() => previewStyles(page)).toEqual(["M-1/2", "M-1/3"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+  });
+
+  test("a mark deleted through MCP forgets its switched-off previews", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => previewStyles(page), { timeout: 3000 }).toEqual(["M-1/1"]);
+    await openMenu(page);
+    await eyes(page).click();
+    expect(await previewsOff(page)).toEqual({ "M-1:1": gm.url() });
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    gm.mcp("delete_mark", { id: "M-1" });
+    await expect(badges(page)).toHaveCount(0);
+    await expect.poll(() => previewsOff(page)).toEqual({});
+  });
+
+  test("on a strict-CSP page, switching a script preview off or on reloads the page, and the choice lasts", async ({ page, gm }) => {
+    await recordViolations(page);
+    await savedMark(page, gm, false, "strict.html");
+    const log = (entry) => `window.gmRuns = (window.gmRuns || []).concat(${JSON.stringify(entry)});`;
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    propose(gm, "M-1", "rename", { script: log("rename") + 'document.getElementById("target").textContent = "Go Pro";' });
+    await expect(page.locator("#target")).toHaveText("Go Pro", { timeout: 3000 });
+    await openMenu(page);
+    await expect(eyes(page)).toHaveCount(2);
+    expectCentred(await iconFit(eyes(page).nth(1)));
+    expect(await page.evaluate(() => window.gmViolations)).toEqual([]);
+
+    // Off: the page reloads, and the script does not run again.
+    await Promise.all([page.waitForEvent("load"), eyes(page).nth(1).click()]);
+    await expect(badges(page)).toHaveText(["1"]);
+    await expect.poll(() => targetBackground(page)).toBe(GREEN);
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmRuns)).toBeUndefined();
+    await expect(page.locator("#target")).toHaveText("Choose Pro");
+    expect(await previewsOff(page)).toEqual({ "M-1:2": gm.url("strict.html") });
+    await openMenu(page);
+    await expect(eyes(page).nth(1)).toHaveAttribute("aria-pressed", "true");
+    await expect(eyes(page).nth(1)).toHaveAccessibleName("gmark: show preview 2 of M-1");
+    await expect(eyes(page).nth(0)).toHaveAttribute("aria-pressed", "false");
+    expectCentred(await iconFit(eyes(page).nth(1)));
+
+    // The outline toggle works under the strict policy too.
+    await outlinesButton(page).click();
+    await expect(outlines(page)).toBeHidden();
+    await outlinesButton(page).click();
+    await expect(outlines(page)).toBeVisible();
+    expect(await page.evaluate(() => window.gmViolations)).toEqual([]);
+
+    // On again: the page reloads and the script runs once.
+    await Promise.all([page.waitForEvent("load"), eyes(page).nth(1).click()]);
+    await expect(page.locator("#target")).toHaveText("Go Pro", { timeout: 3000 });
+    await page.waitForTimeout(2500);
+    expect(await page.evaluate(() => window.gmRuns)).toEqual(["rename"]);
+    expect(await targetBackground(page)).toBe(GREEN);
+    expect(await previewsOff(page)).toEqual({});
+    expect(await page.evaluate(() => window.gmViolations)).toEqual([]);
+  });
+
+  test("without sessionStorage, CSS previews still switch for this page load, and script previews say why they cannot", async ({ page, gm }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "sessionStorage", {
+        configurable: true,
+        get() {
+          throw new DOMException("blocked", "SecurityError");
+        }
+      });
+    });
+    await savedMark(page, gm);
+    const log = (entry) => `window.gmRuns = (window.gmRuns || []).concat(${JSON.stringify(entry)});`;
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    propose(gm, "M-1", "script", { script: log("s") });
+    await expect.poll(() => page.evaluate(() => window.gmRuns), { timeout: 3000 }).toEqual(["s"]);
+    await page.evaluate(() => (window.sameLoad = true));
+    await openMenu(page);
+
+    await eyes(page).nth(0).click();
+    await expect(eyes(page).nth(0)).toHaveAttribute("aria-pressed", "true");
+    expect(await previewStyles(page)).toEqual([]);
+    await page.waitForTimeout(2500);
+    expect(await previewStyles(page)).toEqual([]);
+
+    await eyes(page).nth(1).click();
+    await expect(message(page)).toHaveText(NO_SESSION_STORAGE);
+    await expect(eyes(page).nth(1)).toHaveAttribute("aria-pressed", "false");
+    await page.waitForTimeout(500);
+    expect(await page.evaluate(() => window.sameLoad)).toBe(true);
+  });
+
+  test("the dotted-square button hides mark outlines and badges only while the menu is open", async ({ page, gm }) => {
+    await twoMarks(page, gm);
+    await openMenu(page);
+    const toggle = outlinesButton(page);
+    await expect(toggle).toHaveAccessibleName("gmark: hide mark outlines");
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    const fit = await iconFit(toggle);
+    expect(fit).toMatchObject({ width: 44, height: 44, text: "", hidden: "true", shape: "rect" });
+    expect(parseFloat(fit.radius)).toBeGreaterThanOrEqual(22);
+    expectCentred(fit);
+    expect(await toggle.evaluate((el) => el.querySelector("rect").getAttribute("stroke-dasharray"))).toBe("0 4");
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(toggle).toHaveAccessibleName("gmark: show mark outlines");
+    for (const n of [0, 1]) {
+      await expect(outlines(page).nth(n)).toBeHidden();
+      await expect(badges(page).nth(n)).toBeHidden();
+    }
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    for (const n of [0, 1]) {
+      await expect(outlines(page).nth(n)).toBeVisible();
+      await expect(badges(page).nth(n)).toBeVisible();
+    }
+
+    // Closing the menu, however it closes, always shows them again.
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    const closers = [
+      () => closeButton(page).click(),
+      () => page.keyboard.press("Escape"),
+      async () => page.mouse.click(...Object.values(await center(page, "#target")))
+    ];
+    for (const close of closers) {
+      await openMenu(page);
+      await toggle.click();
+      await expect(outlines(page).first()).toBeHidden();
+      await close();
+      await waitIdle(page);
+      await expect(outlines(page)).toHaveCount(2);
+      await expect(outlines(page).nth(0)).toBeVisible();
+      await expect(badges(page)).toHaveText(["1", "2"]);
+      await expect(badges(page).nth(1)).toBeVisible();
+    }
+    await openMenu(page);
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await toggle.click();
+    gm.mcp("delete_mark", { id: "M-1" });
+    await waitIdle(page);
+    await expect(badges(page)).toHaveText(["2"]);
+    await expect(badges(page)).toBeVisible();
+
+    // The corner stays a lone "+".
+    await expect(button(page)).toHaveText("+");
+    await expect(page.locator(".gmark-control")).toHaveCount(3);
+    await expect(page.locator(".gmark-control:visible")).toHaveCount(1);
+  });
+
+  test.describe("touch", () => {
+    test.use(MOBILE);
+
+    test("taps on the eye and outline buttons do not reach the page", async ({ page, gm }) => {
+      await savedMark(page, gm, true);
+      propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+      await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
+      await openMenu(page, true);
+      await eyes(page).tap();
+      await expect(eyes(page)).toHaveAttribute("aria-pressed", "true");
+      expect(await targetBackground(page)).not.toBe(GREEN);
+      await eyes(page).tap();
+      await expect.poll(() => targetBackground(page)).toBe(GREEN);
+      await outlinesButton(page).tap();
+      await expect(outlines(page)).toBeHidden();
+      await outlinesButton(page).tap();
+      await expect(outlines(page)).toBeVisible();
+      expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+      expect(await overlayState(page)).toBe("menu");
+    });
   });
 });
 

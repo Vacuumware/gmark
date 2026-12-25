@@ -116,8 +116,10 @@ If a save fails, the draft stays with its recordings so you can try again. If th
 
 Tap a saved mark's number badge to open its menu. It shows:
 
-- at the top, the mark's ID and **close** (×) at the right; Escape also closes it
-- one list of its voice notes, each with a play button and its size, such as "Voice note 1 (48 KB)", and the agent's previews, by number and summary, oldest first. While a note downloads, its row says "loading…"; tap the button again to stop.
+- at the top, the mark's ID and **close** (×) at the right; Escape or a tap outside the menu also closes it, and that tap still reaches the page
+- one list of its voice notes, each with a play button and its size, such as "Voice note 1 (48 KB)", and the agent's previews, each with an eye button, by number and summary, oldest first. While a note downloads, its row says "loading…"; tap the button again to stop.
+- **eye**: switch one preview off or on in this tab (see [Previews](#previews))
+- **dotted square**: hide the red outlines and number badges of all marks, so you can see the page under them; tap again to show them. Closing the menu always shows them again.
 - **record**: add another voice note; it is uploaded when you stop
 - **bin**: tap once, then tap "Delete M-7?" again to delete the mark with its voice notes and previews
 
@@ -134,6 +136,8 @@ The overlay loads each script preview from the gmark server, at `/preview/<guid>
 So previews also work on pages with a strict Content-Security-Policy: CSS previews where `style-src` blocks inline styles, and script previews where `script-src` blocks `eval` but allows the gmark origin, as it must for `gmark.js` to load. A script that throws or cannot be loaded shows "preview M-7/2 failed", and later previews still apply. A script still downloading when a single-page app moves to another URL does not run there; it runs when you come back to the mark's page.
 
 Previews stay until their mark is deleted. Deleting a mark removes its CSS previews at once; if it had a script preview, the overlay asks you to reload. When you are happy with a preview, tell the agent to apply it to the code.
+
+To compare with and without a preview, tap its eye in the mark's menu. A CSS preview switches off or back on at once. A preview with a script cannot be undone in place, so its eye reloads the page, and the reloaded page skips it. Switched-off previews are remembered for the tab in `sessionStorage` (`gmark.previewsOff`), never on the server, and stay off until you switch them on or delete the mark.
 
 ## Rotate the token
 
