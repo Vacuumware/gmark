@@ -125,11 +125,12 @@
     "  border-radius: 8px; background: #161616; color: #f5f5f5; line-height: 1.4;",
     "  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4); pointer-events: none; }",
     ".gmark-msg.gmark-show { display: block; }",
-    // A crisp border and a deep shadow set the panel apart from any page.
+    // A light card with a fine border and a soft shadow, so it reads as
+    // gmark's own panel on top of any page.
     ".gmark-panel { position: fixed; left: 8px; right: 8px; display: none; max-height: calc(50% - 16px);",
-    "  overflow: auto; padding: 16px 20px 20px; border: 1px solid #3a3a3a; border-radius: 12px;",
-    "  background: #161616; color: #f5f5f5; font-size: 14px; line-height: 1.5;",
-    "  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5), 0 8px 28px rgba(0, 0, 0, 0.5); pointer-events: auto;",
+    "  overflow: auto; padding: 20px 22px; border: 1px solid rgba(0, 0, 0, 0.08); border-radius: 16px;",
+    "  background: #fff; color: #57606a; font: 14px/1.5 " + SANS + ";",
+    "  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18); pointer-events: auto;",
     "  touch-action: manipulation; -webkit-tap-highlight-color: transparent; }",
     ".gmark-at-bottom { bottom: calc(8px + env(safe-area-inset-bottom, 0px)); }",
     ".gmark-at-top { top: calc(8px + env(safe-area-inset-top, 0px)); }",
@@ -140,28 +141,33 @@
     // The negative margins put the close button's 44-pixel tap area in the
     // panel's top-right corner while the heading keeps the panel's padding.
     ".gmark-head { display: flex; align-items: center; justify-content: space-between; gap: 12px;",
-    "  margin: -8px -14px 12px 0; padding-bottom: 8px; border-bottom: 1px solid #2c2c2c; }",
-    ".gmark-title { margin: 0; font: 600 16px/1.2 " + MONO + "; letter-spacing: 0.02em; }",
+    "  margin: -10px -14px 14px 0; padding-bottom: 10px; border-bottom: 1px solid #eef0f2; }",
+    ".gmark-title { margin: 0; color: #1f2328; font: 500 16px/1.2 " + MONO + "; letter-spacing: 0.04em; }",
     ".gmark-close { flex: none; width: 44px; height: 44px; margin: 0; padding: 0; border: 0; border-radius: 8px;",
-    "  background: transparent; color: #a0a0a0; cursor: pointer; }",
+    "  background: transparent; color: #57606a; cursor: pointer; }",
     ".gmark-close .gmark-icon { width: 20px; height: 20px; }",
-    ".gmark-menu .gmark-close:hover { color: #fff; }",
-    ".gmark-list { margin: 0 0 16px; padding: 0; list-style: none; }",
-    ".gmark-list li { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 6px 0;",
+    ".gmark-menu .gmark-close:hover { color: #1f2328; }",
+    ".gmark-list { margin: 0 0 14px; padding: 0; list-style: none; }",
+    ".gmark-list li { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px 0;",
     "  overflow-wrap: anywhere; }",
-    ".gmark-list li + li { border-top: 1px solid #242424; }",
-    ".gmark-label, .gmark-num { font: 13px/1.5 " + MONO + "; }",
-    ".gmark-num { flex: none; min-width: 32px; color: #a0a0a0; text-align: center; }",
-    ".gmark-empty { margin: 4px 0 16px; color: #a0a0a0; }",
-    ".gmark-play { flex: none; width: 32px; height: 32px; margin: 0; padding: 0; border: 2px solid #fff;",
-    "  border-radius: 50%; background: transparent; color: #fff; font: 12px/1 system-ui, sans-serif; cursor: pointer; }",
+    ".gmark-list li + li { border-top: 1px solid #eef0f2; }",
+    ".gmark-label, .gmark-num { color: #1f2328; font: 13px/1.5 " + MONO + "; }",
+    ".gmark-num { flex: none; min-width: 32px; text-align: center; }",
+    ".gmark-size, .gmark-loading { flex: none; color: #57606a; font: 12px/1.5 " + MONO + "; }",
+    ".gmark-loading:empty { display: none; }",
+    ".gmark-empty { margin: 4px 0 18px; }",
+    ".gmark-play { display: flex; flex: none; align-items: center; justify-content: center; width: 32px; height: 32px;",
+    "  margin: 0; padding: 0; border: 1px solid #d0d7de; border-radius: 50%; background: #fff; color: #1f2328;",
+    "  cursor: pointer; }",
+    ".gmark-play[data-state='loading'] { border-style: dashed; color: #8c959f; }",
+    ".gmark-glyph { display: block; flex: none; width: 16px; height: 16px; fill: currentColor; stroke: none; }",
     ".gmark-actions { display: flex; gap: 12px; align-items: center; justify-content: flex-end;",
-    "  padding-top: 16px; border-top: 1px solid #2c2c2c; }",
-    ".gmark-tool { flex: none; width: 44px; height: 44px; margin: 0; padding: 0; border: 2px solid #fff;",
-    "  border-radius: 22px; background: #fff; color: #1c1c1c; font: 600 18px/1 system-ui, sans-serif; cursor: pointer; }",
+    "  padding-top: 16px; border-top: 1px solid #eef0f2; }",
+    ".gmark-tool { flex: none; width: 44px; height: 44px; margin: 0; padding: 0; border: 1px solid #d0d7de;",
+    "  border-radius: 22px; background: #fff; color: #1f2328; font: 600 18px/1 " + SANS + "; cursor: pointer; }",
     ".gmark-icon { display: block; width: 22px; height: 22px; margin: auto; fill: none; stroke: currentColor;",
     "  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }",
-    ".gmark-mrecord { border-color: #e5484d; }",
+    ".gmark-mrecord { border: 2px solid #e5484d; }",
     ".gmark-mrecord::before { content: ''; display: block; width: 16px; height: 16px; margin: auto;",
     "  border-radius: 50%; background: #e5484d; }",
     ".gmark-menu-recording .gmark-mrecord::before { border-radius: 2px; }",
@@ -207,7 +213,8 @@
   var menu = null;
   var menuSeq = 0; // a menu upload or delete whose number is no longer menuSeq is ignored
   // The voice note loading or playing in the menu, {k, source}; source is
-  // its AudioBufferSourceNode once it has started.
+  // its AudioBufferSourceNode once it has started, and null while the note
+  // is still being fetched and decoded.
   var playing = null;
   var audioCtx = null; // one AudioContext for the page, made on the first play tap
   // The recording in progress, {stream, recorder, chunks}, kept in one place
@@ -1501,8 +1508,21 @@
     play.addEventListener("click", function () {
       onPlay(v.number);
     });
-    ui.plays.push({ k: v.number, el: play });
+    var loading = span("gmark-loading", "");
+    ui.plays.push({ k: v.number, el: play, loading: loading });
     li.append(play, span("gmark-label", "Voice note " + v.number));
+    var size = formatBytes(v.bytes);
+    if (size) li.append(" ", span("gmark-size", "(" + size + ")"));
+    li.append(loading);
+  }
+
+  // formatBytes gives a voice note's size as "512 B", "48 KB", or "1.2 MB",
+  // or "" when the size is unknown.
+  function formatBytes(n) {
+    if (typeof n !== "number" || !(n > 0)) return "";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
   }
 
   // previewRow reads "<k>. <summary>". The space between the two spans is
@@ -1566,15 +1586,40 @@
 
   // icon draws an outline icon from one SVG path on a 24 x 24 grid.
   function icon(d) {
+    return svgIcon("gmark-icon", "path", { d: d });
+  }
+
+  // playGlyph is a filled triangle whose centroid, not its box, sits at the
+  // grid's centre, which is where the eye puts a triangle's middle.
+  function playGlyph() {
+    return glyph("polygon", { points: "7,3 22,12 7,21" });
+  }
+
+  function stopGlyph() {
+    return glyph("rect", { x: 5, y: 5, width: 14, height: 14, rx: 2 });
+  }
+
+  // glyph draws a filled icon from one SVG shape on a 24 x 24 grid.
+  function glyph(shape, attrs) {
+    var svg = svgIcon("gmark-glyph", shape, attrs);
+    svg.setAttribute("fill", "currentColor");
+    return svg;
+  }
+
+  // svgIcon makes an SVG on a 24 x 24 grid holding one shape, hidden from
+  // assistive technology because its button carries the name.
+  function svgIcon(className, shape, attrs) {
     var ns = "http://www.w3.org/2000/svg";
     var svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("class", "gmark-icon");
+    svg.setAttribute("class", className);
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("aria-hidden", "true");
     svg.setAttribute("focusable", "false");
-    var path = document.createElementNS(ns, "path");
-    path.setAttribute("d", d);
-    svg.appendChild(path);
+    var el = document.createElementNS(ns, shape);
+    Object.keys(attrs).forEach(function (name) {
+      el.setAttribute(name, attrs[name]);
+    });
+    svg.appendChild(el);
     return svg;
   }
 
@@ -1587,12 +1632,18 @@
     if (!ui.bin || !ui.panel.contains(ui.bin)) return;
     setLabel(ui.menuRecord, state === "menu-recording" ? "gmark: stop recording" : "gmark: record a voice note");
     ui.bin.classList.toggle("gmark-sure", menu.sure);
-    if (menu.sure) ui.bin.textContent = "delete " + menu.id + "?";
+    if (menu.sure) ui.bin.textContent = "Delete " + menu.id + "?";
     else if (!ui.bin.querySelector("svg")) ui.bin.replaceChildren(binIcon());
     setLabel(ui.bin, "gmark: delete " + menu.id);
     ui.plays.forEach(function (p) {
       var on = !!playing && playing.k === p.k;
-      p.el.textContent = on ? "\u25a0" : "\u25b6";
+      var mode = !on ? "idle" : playing.source ? "playing" : "loading";
+      // The leading space keeps the row's text readable; it is not drawn at
+      // the start of the flex item, where the row's gap spaces it.
+      p.loading.textContent = mode === "loading" ? " loading\u2026" : "";
+      if (p.el.getAttribute("data-state") === mode) return;
+      p.el.setAttribute("data-state", mode);
+      p.el.replaceChildren(on ? stopGlyph() : playGlyph());
       setLabel(p.el, (on ? "gmark: stop voice note " : "gmark: play voice note ") + p.k);
     });
   }
@@ -1754,6 +1805,7 @@
           };
           source.start();
           p.source = source;
+          if (menu && ui) updateMenuButtons();
         });
       })
       .catch(function () {

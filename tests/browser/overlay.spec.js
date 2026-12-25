@@ -1311,23 +1311,21 @@ const menuRecord = (page) => page.locator(".gmark-mrecord");
 const bin = (page) => page.locator(".gmark-bin");
 const closeButton = (page) => page.locator(".gmark-close");
 const plays = (page) => page.locator(".gmark-play");
+const loadingLabel = (page) => page.locator(".gmark-list .gmark-loading");
 const empty = (page) => page.locator(".gmark-panel .gmark-empty");
 const EMPTY = "No voice notes or previews";
 const MONO = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
-// menuRows returns the text of each row in the menu's list, without its
-// play button.
+// voiceText matches a voice note row's text with the recording's size, which
+// varies from run to run, as in "Voice note 1 (12 KB)".
+const voiceText = (k) => new RegExp(`^Voice note ${k} \\(\\d+ (B|KB)\\)$`);
+const voiceRow = (k) => expect.stringMatching(voiceText(k));
+
+// menuRows returns the text of each row in the menu's list.
 function menuRows(page) {
   return panel(page)
     .locator(".gmark-list li")
-    .evaluateAll((lis) =>
-      lis.map((li) =>
-        Array.from(li.childNodes)
-          .filter((n) => n.nodeName !== "BUTTON")
-          .map((n) => n.textContent)
-          .join("")
-      )
-    );
+    .evaluateAll((lis) => lis.map((li) => li.textContent));
 }
 
 // setFileTime sets a file's modification time to the RFC 3339 time at.
@@ -1496,10 +1494,10 @@ test.describe("saved-mark menu", () => {
     await hold.held;
     await openMenu(page);
     await recordInMenu(page);
-    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText([voiceText(1)]);
     await Promise.all([page.waitForResponse(isMarksList(gm)), hold.release()]);
     await page.waitForTimeout(200);
-    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText([voiceText(1)]);
     expect(await overlayState(page)).toBe("menu");
   });
 
@@ -1638,22 +1636,36 @@ test.describe("saved-mark menu", () => {
     expect(Math.abs(c.y + c.height / 2 - (t.y + t.height / 2))).toBeLessThanOrEqual(2);
     expect(row.y).toBeGreaterThan(c.y + c.height);
 
-    // A monospace heading, generous padding, and a clear card edge.
+    // A light card: white surface, dark monospace heading, muted sans-serif
+    // body text, generous padding, and a fine edge with a soft shadow.
     const look = await page.evaluate(() => {
       const root = document.querySelector("gmark-overlay").shadowRoot;
       const panel = getComputedStyle(root.querySelector(".gmark-panel"));
+      const title = getComputedStyle(root.querySelector(".gmark-title"));
+      const empty = getComputedStyle(root.querySelector(".gmark-empty"));
       return {
-        title: getComputedStyle(root.querySelector(".gmark-title")).fontFamily,
-        empty: getComputedStyle(root.querySelector(".gmark-empty")).fontFamily,
-        padding: parseFloat(panel.paddingLeft),
+        title: title.fontFamily,
+        titleColor: title.color,
+        empty: empty.fontFamily,
+        emptyColor: empty.color,
+        background: panel.backgroundColor,
+        padding: Math.min(parseFloat(panel.paddingLeft), parseFloat(panel.paddingTop)),
+        radius: parseFloat(panel.borderTopLeftRadius),
         border: panel.borderTopWidth,
         shadow: panel.boxShadow !== "none"
       };
     });
     expect(look.title).toBe(MONO);
     expect(look.empty).not.toContain("monospace");
-    expect(look.padding).toBeGreaterThanOrEqual(16);
-    expect(look).toMatchObject({ border: "1px", shadow: true });
+    expect(look.padding).toBeGreaterThanOrEqual(20);
+    expect(look.radius).toBeGreaterThanOrEqual(14);
+    expect(look).toMatchObject({
+      background: WHITE,
+      titleColor: "rgb(31, 35, 40)",
+      emptyColor: "rgb(87, 96, 106)",
+      border: "1px",
+      shadow: true
+    });
 
     // While deleting, close is greyed out and ignores taps.
     let release;
@@ -1680,9 +1692,9 @@ test.describe("saved-mark menu", () => {
     await savedMark(page, gm);
     await openMenu(page);
     await recordInMenu(page);
-    await expect.poll(() => menuRows(page)).toEqual(["Voice note 1"]);
+    await expect.poll(() => menuRows(page)).toEqual([voiceRow(1)]);
     await recordInMenu(page);
-    await expect.poll(() => menuRows(page)).toEqual(["Voice note 1", "Voice note 2"]);
+    await expect.poll(() => menuRows(page)).toEqual([voiceRow(1), voiceRow(2)]);
 
     // Voice note 2 and preview 2 share a second: the voice note comes first.
     const folder = path.join(gm.dataDir, "marks", "M-1");
@@ -1696,12 +1708,13 @@ test.describe("saved-mark menu", () => {
     preview(3, "2026-12-24T10:03:00Z", "Undo the border");
     preview(1, "2026-12-24T10:01:00Z", "Make it green");
     preview(2, "2026-12-24T10:02:00Z", "Add a border");
-    const ordered = ["Voice note 1", "1. Make it green", "Voice note 2", "2. Add a border", "3. Undo the border"];
+    const ordered = [voiceRow(1), "1. Make it green", voiceRow(2), "2. Add a border", "3. Undo the border"];
     await expect.poll(() => menuRows(page), { timeout: 5000 }).toEqual(ordered);
+    // The play buttons hold SVG icons, so a row's text is only its label and size.
     await expect(panel(page).locator(".gmark-list li")).toHaveText([
-      /Voice note 1$/,
+      voiceText(1),
       "1. Make it green",
-      /Voice note 2$/,
+      voiceText(2),
       "2. Add a border",
       "3. Undo the border"
     ]);
@@ -1724,11 +1737,11 @@ test.describe("saved-mark menu", () => {
         plays(page).nth(i).click()
       ]);
       expect(res.status()).toBe(200);
-      await expect(plays(page).nth(i)).toHaveText("\u25a0");
+      await expect(plays(page).nth(i)).toHaveAttribute("data-state", "playing");
       await expect(plays(page).nth(i)).toHaveAttribute("aria-label", `gmark: stop voice note ${k}`);
       await expect.poll(() => audio(page)).toMatchObject({ started: i + 1 });
     }
-    await expect(plays(page).nth(0)).toHaveText("\u25b6");
+    await expect(plays(page).nth(0)).toHaveAttribute("data-state", "idle");
     await expect(message(page)).not.toHaveText("voice note cannot be played");
   });
 
@@ -1756,7 +1769,7 @@ test.describe("saved-mark menu", () => {
     );
     await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
     await openMenu(page);
-    await expect.poll(() => menuRows(page)).toEqual(["Voice note 1", "Voice note 2", "1. Earlier"]);
+    await expect.poll(() => menuRows(page)).toEqual(["Voice note 1 (1 B)", "Voice note 2 (1 B)", "1. Earlier"]);
     expect(errors).toEqual([]);
   });
 
@@ -1776,11 +1789,14 @@ test.describe("saved-mark menu", () => {
     await bin(page).click();
     await page.keyboard.press("Escape");
     expect(await overlayState(page)).toBe("menu-recording");
+    // While recording, the overlay does not catch Escape (0002 §6.1), so the
+    // page sees it; the check at the end is about taps.
+    await page.evaluate(() => (window.pageEvents = []));
     await expect.poll(() => page.evaluate(() => window.gmTracks.length)).toBe(1);
     await page.waitForTimeout(300);
     await menuRecord(page).click();
 
-    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText([voiceText(1)]);
     await expect.poll(() => overlayState(page)).toBe("menu");
     expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
     expect(uploads).toHaveLength(1);
@@ -1789,7 +1805,7 @@ test.describe("saved-mark menu", () => {
     expect(await trackStates(page)).toEqual(["ended"]);
 
     await recordInMenu(page);
-    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1", "Voice note 2"]);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText([voiceText(1), voiceText(2)]);
     expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm", "voice-2.webm"]);
     expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
   });
@@ -1801,7 +1817,7 @@ test.describe("saved-mark menu", () => {
     await openMenu(page);
     await recordInMenu(page);
     await expect(plays(page)).toHaveCount(1);
-    await expect(plays(page)).toHaveText("\u25b6");
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
     await expect(plays(page)).toHaveAttribute("aria-label", "gmark: play voice note 1");
 
     const [res] = await Promise.all([
@@ -1813,17 +1829,17 @@ test.describe("saved-mark menu", () => {
     expect(await res.request().headerValue("x-gmark-token")).toBe(gm.token);
     await expect.poll(() => audio(page)).toMatchObject({ started: 1, stopped: 0 });
     expect((await audio(page)).duration).toBeGreaterThan(0);
-    await expect(plays(page)).toHaveText("\u25a0");
+    await expect(plays(page)).toHaveAttribute("data-state", "playing");
     await expect(plays(page)).toHaveAttribute("aria-label", "gmark: stop voice note 1");
     expect(await page.evaluate(() => document.querySelectorAll("audio, video").length)).toBe(0);
 
     await plays(page).click();
-    await expect(plays(page)).toHaveText("\u25b6");
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
     expect(await audio(page)).toMatchObject({ started: 1, stopped: 1, disconnected: 1 });
 
     // Closing the menu stops a note that is playing; the page keeps one AudioContext.
     await plays(page).click();
-    await expect(plays(page)).toHaveText("\u25a0");
+    await expect(plays(page)).toHaveAttribute("data-state", "playing");
     await expect.poll(() => audio(page)).toMatchObject({ started: 2 });
     await page.keyboard.press("Escape");
     await waitIdle(page);
@@ -1845,34 +1861,36 @@ test.describe("saved-mark menu", () => {
     await expect(plays(page)).toHaveCount(1);
 
     await plays(page).click();
-    await expect(plays(page)).toHaveText("\u25a0");
+    await expect(plays(page)).toHaveAttribute("data-state", "playing");
     await expect.poll(() => audio(page)).toMatchObject({ started: 1, state: "running" });
-    await expect(plays(page)).toHaveText("\u25a0");
+    await expect(plays(page)).toHaveAttribute("data-state", "playing");
     await plays(page).click();
-    await expect(plays(page)).toHaveText("\u25b6");
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
     expect(await audio(page)).toMatchObject({ stopped: 1, disconnected: 1 });
 
     // A note that ends by itself puts the button back to play.
     await plays(page).click();
     await expect.poll(() => audio(page)).toMatchObject({ started: 2 });
-    await expect(plays(page)).toHaveText("\u25a0");
+    await expect(plays(page)).toHaveAttribute("data-state", "playing");
     await expect.poll(() => audio(page), { timeout: 5000 }).toMatchObject({ ended: 2 });
-    await expect(plays(page)).toHaveText("\u25b6");
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
     await expect(plays(page)).toHaveAttribute("aria-label", "gmark: play voice note 1");
     await expect(message(page)).not.toHaveText("voice note cannot be played");
 
     // The menu keeps its own look under the strict policy, and the header's
     // close button closes it.
-    await expect.poll(() => menuRows(page)).toEqual(["Voice note 1"]);
+    await expect.poll(() => menuRows(page)).toEqual([voiceRow(1)]);
     const look = await page.evaluate(() => {
       const root = document.querySelector("gmark-overlay").shadowRoot;
       return {
         title: getComputedStyle(root.querySelector(".gmark-title")).fontFamily,
         border: getComputedStyle(root.querySelector(".gmark-panel")).borderTopWidth,
-        close: root.querySelector(".gmark-head .gmark-close").getBoundingClientRect().width
+        background: getComputedStyle(root.querySelector(".gmark-panel")).backgroundColor,
+        close: root.querySelector(".gmark-head .gmark-close").getBoundingClientRect().width,
+        icon: root.querySelector(".gmark-play svg polygon").getBoundingClientRect().width > 0
       };
     });
-    expect(look).toEqual({ title: MONO, border: "1px", close: 44 });
+    expect(look).toEqual({ title: MONO, border: "1px", background: WHITE, close: 44, icon: true });
     await closeButton(page).click();
     await waitIdle(page);
     await expect(panel(page)).toBeHidden();
@@ -1898,14 +1916,18 @@ test.describe("saved-mark menu", () => {
     });
 
     await plays(page).click();
-    await expect(plays(page)).toHaveText("\u25a0");
+    await expect(plays(page)).toHaveAttribute("data-state", "loading");
+    await expect(plays(page)).toHaveAttribute("aria-label", "gmark: stop voice note 1");
+    await expect(loadingLabel(page)).toHaveText("loading\u2026");
     // The AudioContext is made and running inside the tap, before the download ends.
     await expect.poll(() => audio(page)).toMatchObject({ contexts: 1, state: "running", started: 0 });
     await page.waitForTimeout(5500);
+    await expect(loadingLabel(page)).toHaveText("loading\u2026");
     release();
 
     await expect.poll(() => audio(page)).toMatchObject({ started: 1 });
-    await expect(plays(page)).toHaveText("\u25a0");
+    await expect(plays(page)).toHaveAttribute("data-state", "playing");
+    await expect(loadingLabel(page)).toHaveText("");
     await expect(message(page)).not.toHaveText("voice note cannot be played");
     expect(errors).toEqual([]);
   });
@@ -1919,9 +1941,9 @@ test.describe("saved-mark menu", () => {
 
     await plays(page).click();
     await expect.poll(() => audio(page)).toMatchObject({ started: 1 });
-    await expect(plays(page)).toHaveText("\u25a0");
+    await expect(plays(page)).toHaveAttribute("data-state", "playing");
     await setVisible(page, false);
-    await expect(plays(page)).toHaveText("\u25b6");
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
     expect(await audio(page)).toMatchObject({ started: 1, stopped: 1, disconnected: 1 });
     await setVisible(page, true);
 
@@ -1938,16 +1960,185 @@ test.describe("saved-mark menu", () => {
     });
     await plays(page).click();
     await sent;
-    await expect(plays(page)).toHaveText("\u25a0");
+    await expect(plays(page)).toHaveAttribute("data-state", "loading");
     await setVisible(page, false);
-    await expect(plays(page)).toHaveText("\u25b6");
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
+    await expect(loadingLabel(page)).toHaveText("");
     const reply = page.waitForResponse(`${gm.base}/marks/M-1/voice/1`);
     release();
     await reply;
     await page.waitForTimeout(300);
     expect(await audio(page)).toMatchObject({ started: 1 });
-    await expect(plays(page)).toHaveText("\u25b6");
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
     expect(await overlayState(page)).toBe("menu");
+  });
+
+  test("play and stop are bold SVG icons centred in their circle", async ({ page, gm }) => {
+    await trackMedia(page);
+    await trackAudio(page, { silent: true });
+    await savedMark(page, gm);
+    await openMenu(page);
+    await recordInMenu(page);
+    await expect(plays(page)).toHaveCount(1);
+
+    // shape returns the icon's shape and size, and how far its centre lies
+    // from the button's centre.
+    const shape = () =>
+      plays(page).evaluate((el) => {
+        const svg = el.querySelector("svg");
+        const shapes = svg.querySelectorAll("polygon, rect");
+        const b = el.getBoundingClientRect();
+        const s = svg.getBoundingClientRect();
+        const r = shapes[0].getBoundingClientRect();
+        return {
+          shapes: Array.from(shapes, (n) => n.nodeName),
+          text: el.textContent,
+          hidden: svg.getAttribute("aria-hidden"),
+          fill: getComputedStyle(shapes[0]).fill,
+          svg: [s.width, s.height],
+          dx: r.x + r.width / 2 - (b.x + b.width / 2),
+          dy: r.y + r.height / 2 - (b.y + b.height / 2),
+          size: Math.max(r.width, r.height)
+        };
+      });
+
+    const play = await shape();
+    expect(play).toMatchObject({ shapes: ["polygon"], text: "", hidden: "true", fill: "rgb(31, 35, 40)", svg: [16, 16] });
+    // The triangle's box sits slightly right of centre, so its centroid is centred.
+    expect(play.dx).toBeGreaterThanOrEqual(0);
+    expect(play.dx).toBeLessThanOrEqual(2.5);
+    expect(Math.abs(play.dy)).toBeLessThanOrEqual(0.5);
+    expect(play.size).toBeGreaterThanOrEqual(10);
+    await expect(plays(page)).toHaveAccessibleName("gmark: play voice note 1");
+
+    await plays(page).click();
+    await expect(plays(page)).toHaveAttribute("data-state", "playing");
+    const stop = await shape();
+    expect(stop).toMatchObject({ shapes: ["rect"], text: "", hidden: "true", svg: [16, 16] });
+    expect(Math.abs(stop.dx)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(stop.dy)).toBeLessThanOrEqual(0.5);
+    expect(stop.size).toBeGreaterThanOrEqual(8);
+    await expect(plays(page)).toHaveAccessibleName("gmark: stop voice note 1");
+  });
+
+  test("each voice note shows its size in brackets when the size is known", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    const folder = path.join(gm.dataDir, "marks", "M-1");
+    fs.mkdirSync(folder, { recursive: true });
+    for (let k = 1; k <= 6; k++) {
+      fs.writeFileSync(path.join(folder, `voice-${k}.webm`), "x");
+      setFileTime(path.join(folder, `voice-${k}.webm`), `2026-12-24T10:0${k}:00Z`);
+    }
+    // Sizes as the server could report them, including missing and unusable ones.
+    const sizes = [500, 48 * 1024, 1.2 * 1024 * 1024, 0, "12", undefined];
+    await page.route(
+      (url) => url.href.startsWith(`${gm.base}/marks?`),
+      async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        const response = await route.fetch();
+        const list = await response.json();
+        for (const m of list) m.voice_notes.forEach((v, i) => (v.bytes = sizes[i]));
+        return route.fulfill({ response, json: list });
+      }
+    );
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await openMenu(page);
+    await expect.poll(() => menuRows(page)).toEqual([
+      "Voice note 1 (500 B)",
+      "Voice note 2 (48 KB)",
+      "Voice note 3 (1.2 MB)",
+      "Voice note 4",
+      "Voice note 5",
+      "Voice note 6"
+    ]);
+    await expect(panel(page).locator(".gmark-size")).toHaveCount(3);
+    const look = await panel(page)
+      .locator(".gmark-size")
+      .first()
+      .evaluate((e) => ({ color: getComputedStyle(e).color, font: getComputedStyle(e).fontFamily }));
+    expect(look).toEqual({ color: "rgb(87, 96, 106)", font: MONO });
+    // Nothing is loading, so no row says so.
+    await expect(panel(page).getByText("loading\u2026")).toHaveCount(0);
+  });
+
+  test("'loading…' shows only while a note is fetched and decoded, and clears on cancel and on error", async ({ page, gm }) => {
+    await trackMedia(page);
+    await trackAudio(page, { silent: true });
+    await savedMark(page, gm);
+    await openMenu(page);
+    await recordInMenu(page);
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
+    await expect(panel(page).getByText("loading\u2026")).toHaveCount(0);
+
+    // holdNote holds the next reply for the note until release is called,
+    // then answers it with the server's reply, or with a 500 when fail is set.
+    const holdNote = async (fail) => {
+      let release;
+      const released = new Promise((r) => (release = r));
+      let onSent;
+      const sent = new Promise((r) => (onSent = r));
+      await page.unroute(`${gm.base}/marks/M-1/voice/1`);
+      await page.route(`${gm.base}/marks/M-1/voice/1`, async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        onSent();
+        await released;
+        if (!fail) return route.continue();
+        return route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          headers: { "Access-Control-Allow-Origin": gm.origin },
+          body: '{"error":"disk"}'
+        });
+      });
+      return { sent, release };
+    };
+    const row = panel(page).locator(".gmark-list li").first();
+
+    // Loading, then playing as soon as the note starts.
+    let hold = await holdNote(false);
+    await plays(page).click();
+    await hold.sent;
+    await expect(plays(page)).toHaveAttribute("data-state", "loading");
+    await expect(plays(page)).toHaveAccessibleName("gmark: stop voice note 1");
+    await expect(row.locator(".gmark-loading")).toHaveText("loading\u2026");
+    await expect(row.locator(".gmark-loading")).toBeVisible();
+    await expect(row).toHaveText(/^Voice note 1 \(\d+ (B|KB)\) loading\u2026$/);
+    expect(await audio(page)).toMatchObject({ started: 0 });
+    hold.release();
+    await expect.poll(() => audio(page)).toMatchObject({ started: 1 });
+    await expect(plays(page)).toHaveAttribute("data-state", "playing");
+    await expect(row.locator(".gmark-loading")).toHaveText("");
+    await expect(row.locator(".gmark-loading")).toBeHidden();
+    await expect(row).toHaveText(voiceText(1));
+    await plays(page).click();
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
+
+    // Tapping while loading cancels; the late reply is not played.
+    hold = await holdNote(false);
+    await plays(page).click();
+    await hold.sent;
+    await expect(row.locator(".gmark-loading")).toHaveText("loading\u2026");
+    await plays(page).click();
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
+    await expect(plays(page)).toHaveAccessibleName("gmark: play voice note 1");
+    await expect(row.locator(".gmark-loading")).toHaveText("");
+    const late = page.waitForResponse(`${gm.base}/marks/M-1/voice/1`);
+    hold.release();
+    await late;
+    await page.waitForTimeout(300);
+    expect(await audio(page)).toMatchObject({ started: 1 });
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
+
+    // An error reply clears it and says the note cannot be played.
+    hold = await holdNote(true);
+    await plays(page).click();
+    await hold.sent;
+    await expect(row.locator(".gmark-loading")).toHaveText("loading\u2026");
+    hold.release();
+    await expect(message(page)).toHaveText("voice note cannot be played");
+    await expect(plays(page)).toHaveAttribute("data-state", "idle");
+    await expect(row.locator(".gmark-loading")).toHaveText("");
+    expect(await audio(page)).toMatchObject({ started: 1 });
   });
 
   test("a 413 on upload shows 'voice note not saved'", async ({ page, gm }) => {
@@ -1988,12 +2179,12 @@ test.describe("saved-mark menu", () => {
     await savedMark(page, gm);
     await openMenu(page);
     await recordInMenu(page);
-    await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+    await expect(panel(page).locator(".gmark-list li")).toHaveText([voiceText(1)]);
 
     await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
     expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 44, height: 44 });
     await bin(page).click();
-    await expect(bin(page)).toHaveText("delete M-1?");
+    await expect(bin(page)).toHaveText("Delete M-1?");
     await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
     expect(await bin(page).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(RED);
     const sure = await binLook(page);
@@ -2001,11 +2192,11 @@ test.describe("saved-mark menu", () => {
     expect(sure.width).toBeGreaterThan(44);
     // Any other tap takes the first one back.
     await panel(page).locator(".gmark-title").click();
-    await expect(bin(page)).not.toHaveText("delete M-1?");
+    await expect(bin(page)).not.toHaveText("Delete M-1?");
     expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 44, height: 44 });
     await bin(page).click();
     await page.mouse.click(...Object.values(await center(page, "#target")));
-    await expect(bin(page)).not.toHaveText("delete M-1?");
+    await expect(bin(page)).not.toHaveText("Delete M-1?");
     expect(gm.marks()).toHaveLength(1);
 
     const deletes = [];
@@ -2032,7 +2223,7 @@ test.describe("saved-mark menu", () => {
       await openMenu(page);
       await Promise.all([page.waitForResponse(isMarksList(gm)), recordInMenu(page)]);
       await expect(message(page)).toHaveText(VOICE_NOT_CONFIRMED);
-      await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+      await expect(panel(page).locator(".gmark-list li")).toHaveText([voiceText(1)]);
       expect(await overlayState(page)).toBe("menu");
       expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
     });
@@ -2071,7 +2262,7 @@ test.describe("saved-mark menu", () => {
       expect(await overlayState(page)).toBe("menu");
       await expect(panel(page).locator(".gmark-title")).toHaveText("M-1");
       await expect(badges(page)).toHaveText(["1"]);
-      await expect(bin(page)).not.toHaveText("delete M-1?");
+      await expect(bin(page)).not.toHaveText("Delete M-1?");
       expect(gm.marks()).toHaveLength(1);
     });
   });
@@ -2088,7 +2279,7 @@ test.describe("saved-mark menu", () => {
       expect(box.y + box.height).toBe(915 - 8);
 
       await recordInMenu(page, 300, true);
-      await expect(panel(page).locator(".gmark-list li")).toHaveText(["Voice note 1"]);
+      await expect(panel(page).locator(".gmark-list li")).toHaveText([voiceText(1)]);
       expect(gm.voiceFiles("M-1")).toEqual(["voice-1.webm"]);
 
       await bin(page).tap();
@@ -2141,10 +2332,10 @@ test.describe("saved-mark menu", () => {
         const r = svg.getBoundingClientRect();
         return { display: s.display, stroke: s.stroke, fill: s.fill, width: r.width, height: r.height, text: el.textContent };
       });
-      expect(icon).toEqual({ display: "block", stroke: "rgb(28, 28, 28)", fill: "none", width: 22, height: 22, text: "" });
+      expect(icon).toEqual({ display: "block", stroke: "rgb(31, 35, 40)", fill: "none", width: 22, height: 22, text: "" });
 
       await bin(page).tap();
-      await expect(bin(page)).toHaveText("delete M-1?");
+      await expect(bin(page)).toHaveText("Delete M-1?");
       await panel(page).locator(".gmark-title").tap();
       await expect(bin(page).locator("svg")).toHaveCount(1);
       expect(await binLook(page)).toMatchObject({ width: 44, height: 44 });
@@ -2178,7 +2369,7 @@ test.describe("saved-mark menu", () => {
       await recordInMenu(page);
       await expect(plays(page)).toHaveCount(1);
       await plays(page).click();
-      await expect(plays(page)).toHaveText("\u25a0");
+      await expect(plays(page)).toHaveAttribute("data-state", "playing");
       await expect.poll(() => audio(page)).toMatchObject({ started: 1, stopped: 0 });
       await bin(page).click();
       await bin(page).click();
