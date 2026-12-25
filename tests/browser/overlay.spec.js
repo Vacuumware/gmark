@@ -802,6 +802,43 @@ function trackMedia(page, { hold = false } = {}) {
   }, hold);
 }
 
+// trackAudio counts the AudioContexts made and the AudioBufferSourceNodes
+// started, stopped, disconnected, and ended; the real Web Audio APIs still
+// run. With silent, notes are decoded but never really started, so they
+// never end by themselves.
+function trackAudio(page, { silent = false } = {}) {
+  return page.addInitScript((silent) => {
+    const a = (window.gmAudio = { contexts: 0, started: 0, stopped: 0, disconnected: 0, ended: 0, duration: 0 });
+    const Real = window.AudioContext;
+    window.AudioContext = class extends Real {
+      constructor(...args) {
+        super(...args);
+        a.contexts++;
+        window.gmContext = this;
+      }
+    };
+    const node = AudioBufferSourceNode.prototype;
+    const { start, stop, disconnect } = node;
+    node.start = function (...args) {
+      a.started++;
+      a.duration = this.buffer.duration;
+      this.addEventListener("ended", () => a.ended++);
+      if (!silent) start.apply(this, args);
+    };
+    node.stop = function (...args) {
+      a.stopped++;
+      if (!silent) stop.apply(this, args);
+    };
+    node.disconnect = function (...args) {
+      a.disconnected++;
+      return disconnect.apply(this, args);
+    };
+  }, silent);
+}
+
+const audio = (page) =>
+  page.evaluate(() => ({ ...window.gmAudio, state: window.gmContext ? window.gmContext.state : "none" }));
+
 const trackStates = (page) => page.evaluate(() => window.gmTracks.map((t) => t.readyState));
 
 // recordNote records for ms milliseconds on the open draft.
@@ -1276,8 +1313,8 @@ const closeButton = (page) => page.locator(".gmark-close");
 const plays = (page) => page.locator(".gmark-play");
 
 // savedMark saves a mark on #target and clears what the page has seen.
-async function savedMark(page, gm, tap = false) {
-  await open(page, gm);
+async function savedMark(page, gm, tap = false, file = "index.html") {
+  await open(page, gm, file);
   await arm(page, tap);
   const c = await center(page, "#target");
   if (tap) await page.touchscreen.tap(c.x, c.y);
@@ -1583,25 +1620,15 @@ test.describe("saved-mark menu", () => {
     expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
   });
 
-  test("play fetches the note with the token and plays it outside the page", async ({ page, gm }) => {
+  test("play fetches the note with the token and plays it with Web Audio, outside the page", async ({ page, gm }) => {
     await trackMedia(page);
-    // Records what is played; the real element still loads the audio.
-    await page.addInitScript(() => {
-      window.gmPlayed = [];
-      window.gmPaused = 0;
-      HTMLMediaElement.prototype.play = function () {
-        window.gmPlayed.push(this.src);
-        return Promise.resolve();
-      };
-      HTMLMediaElement.prototype.pause = function () {
-        window.gmPaused++;
-      };
-    });
+    await trackAudio(page, { silent: true });
     await savedMark(page, gm);
     await openMenu(page);
     await recordInMenu(page);
     await expect(plays(page)).toHaveCount(1);
     await expect(plays(page)).toHaveText("\u25b6");
+    await expect(plays(page)).toHaveAttribute("aria-label", "gmark: play voice note 1");
 
     const [res] = await Promise.all([
       page.waitForResponse((r) => r.url() === `${gm.base}/marks/M-1/voice/1` && r.request().method() === "GET"),
@@ -1610,22 +1637,127 @@ test.describe("saved-mark menu", () => {
     expect(res.status()).toBe(200);
     expect(res.headers()["content-type"]).toBe("audio/webm");
     expect(await res.request().headerValue("x-gmark-token")).toBe(gm.token);
-    await expect.poll(() => page.evaluate(() => window.gmPlayed.length)).toBe(1);
-    expect(await page.evaluate(() => window.gmPlayed[0])).toMatch(/^blob:/);
+    await expect.poll(() => audio(page)).toMatchObject({ started: 1, stopped: 0 });
+    expect((await audio(page)).duration).toBeGreaterThan(0);
     await expect(plays(page)).toHaveText("\u25a0");
-    expect(await page.evaluate(() => document.querySelectorAll("audio").length)).toBe(0);
+    await expect(plays(page)).toHaveAttribute("aria-label", "gmark: stop voice note 1");
+    expect(await page.evaluate(() => document.querySelectorAll("audio, video").length)).toBe(0);
 
     await plays(page).click();
     await expect(plays(page)).toHaveText("\u25b6");
-    expect(await page.evaluate(() => window.gmPaused)).toBe(1);
+    expect(await audio(page)).toMatchObject({ started: 1, stopped: 1, disconnected: 1 });
 
-    // Closing the menu stops a note that is playing.
+    // Closing the menu stops a note that is playing; the page keeps one AudioContext.
     await plays(page).click();
     await expect(plays(page)).toHaveText("\u25a0");
-    await expect.poll(() => page.evaluate(() => window.gmPlayed.length)).toBe(2);
+    await expect.poll(() => audio(page)).toMatchObject({ started: 2 });
     await page.keyboard.press("Escape");
     await waitIdle(page);
-    expect(await page.evaluate(() => window.gmPaused)).toBe(2);
+    expect(await audio(page)).toMatchObject({ contexts: 1, started: 2, stopped: 2, disconnected: 2 });
+  });
+
+  test("on a page with Gitomat's strict CSP, a voice note plays, stops, and ends with no CSP violation", async ({ page, gm }) => {
+    await trackMedia(page);
+    await trackAudio(page);
+    await page.addInitScript(() => {
+      window.gmViolations = [];
+      document.addEventListener("securitypolicyviolation", (e) => {
+        window.gmViolations.push(`${e.effectiveDirective} ${e.blockedURI}`);
+      });
+    });
+    await savedMark(page, gm, false, "strict.html");
+    await openMenu(page);
+    await recordInMenu(page, 1500);
+    await expect(plays(page)).toHaveCount(1);
+
+    await plays(page).click();
+    await expect(plays(page)).toHaveText("\u25a0");
+    await expect.poll(() => audio(page)).toMatchObject({ started: 1, state: "running" });
+    await expect(plays(page)).toHaveText("\u25a0");
+    await plays(page).click();
+    await expect(plays(page)).toHaveText("\u25b6");
+    expect(await audio(page)).toMatchObject({ stopped: 1, disconnected: 1 });
+
+    // A note that ends by itself puts the button back to play.
+    await plays(page).click();
+    await expect.poll(() => audio(page)).toMatchObject({ started: 2 });
+    await expect(plays(page)).toHaveText("\u25a0");
+    await expect.poll(() => audio(page), { timeout: 5000 }).toMatchObject({ ended: 2 });
+    await expect(plays(page)).toHaveText("\u25b6");
+    await expect(plays(page)).toHaveAttribute("aria-label", "gmark: play voice note 1");
+    await expect(message(page)).not.toHaveText("voice note cannot be played");
+    expect(await page.evaluate(() => window.gmViolations)).toEqual([]);
+  });
+
+  test("a voice note whose download takes over 5 seconds still plays", async ({ page, gm }) => {
+    test.setTimeout(60000);
+    await trackMedia(page);
+    await trackAudio(page);
+    const errors = [];
+    page.on("console", (m) => /NotAllowedError/.test(m.text()) && errors.push(m.text()));
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await savedMark(page, gm);
+    await openMenu(page);
+    await recordInMenu(page, 1500);
+    let release;
+    const held = new Promise((r) => (release = r));
+    await page.route(`${gm.base}/marks/M-1/voice/1`, async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      await held;
+      return route.continue();
+    });
+
+    await plays(page).click();
+    await expect(plays(page)).toHaveText("\u25a0");
+    // The AudioContext is made and running inside the tap, before the download ends.
+    await expect.poll(() => audio(page)).toMatchObject({ contexts: 1, state: "running", started: 0 });
+    await page.waitForTimeout(5500);
+    release();
+
+    await expect.poll(() => audio(page)).toMatchObject({ started: 1 });
+    await expect(plays(page)).toHaveText("\u25a0");
+    await expect(message(page)).not.toHaveText("voice note cannot be played");
+    expect(errors).toEqual([]);
+  });
+
+  test("hiding the page, as when switching tabs, stops a note that is playing or loading", async ({ page, gm }) => {
+    await trackMedia(page);
+    await trackAudio(page, { silent: true });
+    await savedMark(page, gm);
+    await openMenu(page);
+    await recordInMenu(page);
+
+    await plays(page).click();
+    await expect.poll(() => audio(page)).toMatchObject({ started: 1 });
+    await expect(plays(page)).toHaveText("\u25a0");
+    await setVisible(page, false);
+    await expect(plays(page)).toHaveText("\u25b6");
+    expect(await audio(page)).toMatchObject({ started: 1, stopped: 1, disconnected: 1 });
+    await setVisible(page, true);
+
+    // A download that finishes after the page was hidden does not start playing.
+    let release;
+    const held = new Promise((r) => (release = r));
+    let fetched;
+    const sent = new Promise((r) => (fetched = r));
+    await page.route(`${gm.base}/marks/M-1/voice/1`, async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      fetched();
+      await held;
+      return route.continue();
+    });
+    await plays(page).click();
+    await sent;
+    await expect(plays(page)).toHaveText("\u25a0");
+    await setVisible(page, false);
+    await expect(plays(page)).toHaveText("\u25b6");
+    const reply = page.waitForResponse(`${gm.base}/marks/M-1/voice/1`);
+    release();
+    await reply;
+    await page.waitForTimeout(300);
+    expect(await audio(page)).toMatchObject({ started: 1 });
+    await expect(plays(page)).toHaveText("\u25b6");
+    expect(await overlayState(page)).toBe("menu");
   });
 
   test("a 413 on upload shows 'voice note not saved'", async ({ page, gm }) => {
@@ -1828,9 +1960,7 @@ test.describe("saved-mark menu", () => {
       await trackMedia(page);
       const requests = [];
       page.on("request", (r) => r.url().startsWith(`${gm.base}/marks/`) && r.method() !== "OPTIONS" && requests.push(r));
-      await page.addInitScript(() => {
-        HTMLMediaElement.prototype.play = () => Promise.resolve();
-      });
+      await trackAudio(page, { silent: true });
       await open(page, gm, "index.html", "");
       await arm(page);
       await page.mouse.click(...Object.values(await center(page, "#target")));
@@ -1842,9 +1972,11 @@ test.describe("saved-mark menu", () => {
       await expect(plays(page)).toHaveCount(1);
       await plays(page).click();
       await expect(plays(page)).toHaveText("\u25a0");
+      await expect.poll(() => audio(page)).toMatchObject({ started: 1, stopped: 0 });
       await bin(page).click();
       await bin(page).click();
       await waitIdle(page);
+      expect(await audio(page)).toMatchObject({ started: 1, stopped: 1 });
       expect(gm.marks()).toEqual([]);
       await expect.poll(() => requests.map((r) => r.method())).toEqual(["POST", "GET", "DELETE"]);
       for (const r of requests) expect(await r.headerValue("x-gmark-token")).toBeNull();

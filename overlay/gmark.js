@@ -184,7 +184,10 @@
   // flight.
   var menu = null;
   var menuSeq = 0; // a menu upload or delete whose number is no longer menuSeq is ignored
-  var playing = null; // the voice note playing in the menu, {k, audio, url}
+  // The voice note loading or playing in the menu, {k, source}; source is
+  // its AudioBufferSourceNode once it has started.
+  var playing = null;
+  var audioCtx = null; // one AudioContext for the page, made on the first play tap
   // The recording in progress, {stream, recorder, chunks}, kept in one place
   // so dropRecording can always stop it. Replacing it marks a microphone
   // request that is still waiting as abandoned.
@@ -344,7 +347,7 @@
     window.addEventListener("resize", placeMarks);
     tracker = setInterval(trackPage, TRACK_INTERVAL);
     poller = setInterval(poll, POLL_INTERVAL);
-    document.addEventListener("visibilitychange", poll);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     setState("idle");
   }
 
@@ -372,7 +375,7 @@
     if (!ui) return;
     clearInterval(tracker);
     clearInterval(poller);
-    document.removeEventListener("visibilitychange", poll);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     clearTimeout(msgTimer);
     window.removeEventListener("scroll", placeMarks, { capture: true });
     window.removeEventListener("resize", placeMarks);
@@ -703,7 +706,8 @@
   // token header when sent is "". A string body is sent as JSON; a FormData
   // body as multipart; a Blob with its own type. It resolves to {status,
   // data} once the whole body is read, or rejects on a network error or
-  // after timeout milliseconds. With binary, data is a Blob for a 2xx reply.
+  // after timeout milliseconds. With binary, data is an ArrayBuffer for a 2xx
+  // reply.
   function request(method, path, sent, body, timeout, binary) {
     var ctrl = new AbortController();
     var timer = setTimeout(function () {
@@ -722,8 +726,8 @@
     })
       .then(function (res) {
         if (binary && res.ok) {
-          return res.blob().then(function (blob) {
-            return { status: res.status, data: blob };
+          return res.arrayBuffer().then(function (buf) {
+            return { status: res.status, data: buf };
           });
         }
         return res.text().then(function (text) {
@@ -1079,6 +1083,13 @@
   function poll() {
     if (loading || !ui || document.visibilityState !== "visible") return;
     loadMarks();
+  }
+
+  // Switching tabs or minimizing the browser hides the page without a
+  // pagehide, so a voice note playing or loading is stopped here too.
+  function onVisibilityChange() {
+    if (document.visibilityState === "hidden") stopPlaying();
+    else poll();
   }
 
   // ignorePendingLoads drops the replies of loads already sent. Call it after
@@ -1632,18 +1643,33 @@
   }
 
   // onPlay plays voice note k, or stops it if it is playing. The audio is
-  // fetched with the token header and never added to the page.
+  // fetched with the token header, decoded, and played with Web Audio, so no
+  // media element or blob: URL is needed and a page's media-src does not
+  // apply. The AudioContext is made or resumed inside the tap, before the
+  // download, so the tap still counts when a slow download finishes.
   function onPlay(k) {
     if (state !== "menu") return;
     var again = !!playing && playing.k === k;
     stopPlaying();
     if (again) return;
-    var p = { k: k, audio: null, url: "" };
+    var p = { k: k, source: null };
     var sent = token;
     playing = p;
     updateMenuButtons();
-    request("GET", "/marks/" + menu.id + "/voice/" + k, sent, null, UPLOAD_TIMEOUT, true).then(
-      function (res) {
+    var ctx;
+    try {
+      ctx = audioContext();
+    } catch (e) {
+      playFailed(p);
+      return;
+    }
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(function () {
+        playFailed(p);
+      });
+    }
+    request("GET", "/marks/" + menu.id + "/voice/" + k, sent, null, UPLOAD_TIMEOUT, true)
+      .then(function (res) {
         if (playing !== p) return;
         if (res.status === 401) {
           stopPlaying();
@@ -1654,19 +1680,29 @@
           playFailed(p);
           return;
         }
-        p.url = URL.createObjectURL(res.data);
-        p.audio = new Audio(p.url);
-        p.audio.onended = function () {
-          if (playing === p) stopPlaying();
-        };
-        p.audio.play().catch(function () {
-          playFailed(p);
+        return ctx.decodeAudioData(res.data).then(function (audio) {
+          if (playing !== p) return;
+          var source = ctx.createBufferSource();
+          source.buffer = audio;
+          source.connect(ctx.destination);
+          source.onended = function () {
+            if (playing === p) stopPlaying();
+          };
+          source.start();
+          p.source = source;
         });
-      },
-      function () {
+      })
+      .catch(function () {
         playFailed(p);
-      }
-    );
+      });
+  }
+
+  function audioContext() {
+    if (!audioCtx) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AC();
+    }
+    return audioCtx;
   }
 
   function playFailed(p) {
@@ -1679,11 +1715,11 @@
     var p = playing;
     playing = null;
     if (!p) return;
-    if (p.audio) {
-      p.audio.onended = null;
-      p.audio.pause();
+    if (p.source) {
+      p.source.onended = null;
+      p.source.stop();
+      p.source.disconnect();
     }
-    if (p.url) URL.revokeObjectURL(p.url);
     if (menu && ui) updateMenuButtons();
   }
 

@@ -16,7 +16,7 @@ Technical specification for `specs/0002-voice-notes-and-previews/intent.md`. Rea
                                             gmark mcp (stdio) ◄── agent
 ```
 
-Constraints are unchanged: Go standard library only. The overlay stays plain JavaScript with no build step and no dependencies. New browser APIs used: `MediaRecorder`, `navigator.mediaDevices.getUserMedia`, `FormData`, `Blob`, `URL.createObjectURL`, and `Audio`.
+Constraints are unchanged: Go standard library only. The overlay stays plain JavaScript with no build step and no dependencies. New browser APIs used: `MediaRecorder`, `navigator.mediaDevices.getUserMedia`, `FormData`, `Blob`, and the Web Audio API (`AudioContext`, `decodeAudioData`, `AudioBufferSourceNode`) for playback, which needs no `media-src` in a page's Content-Security-Policy.
 
 ## 2. Files
 
@@ -360,7 +360,11 @@ The same cleanup runs on `pagehide`. The recorder and tracks are kept in one pla
   - Previews: one row per preview, "1. <summary>". Or "No previews".
   - Buttons: record (red outline, red dot), bin (a dark outline bin icon, drawn as inline SVG), and close (×). All three are white circles, 44 × 44 CSS pixels.
 - While the menu is open, the corner button is hidden. The page stays usable outside the panel.
-- **Play**: fetches `GET /marks/M-7/voice/<k>` with the token header (10-minute timeout) and plays it with `new Audio(URL.createObjectURL(blob))`. The `Audio` object is never added to the page. Tapping again stops it. Only one note plays at a time.
+- **Play**: plays the note with the Web Audio API, so it works on pages with a strict Content-Security-Policy: no media element or `blob:` URL is used, so the page's `media-src` does not apply, and the download only needs `connect-src`.
+  - Inside the tap, before the download, the overlay makes the page's one `AudioContext` (`AudioContext` or `webkitAudioContext`) or reuses it, and resumes it if it is suspended. This keeps the tap's user gesture, so a slow download still plays.
+  - It fetches `GET /marks/M-7/voice/<k>` with the token header (10-minute timeout), decodes the reply with `decodeAudioData`, and plays it with an `AudioBufferSourceNode` connected to the context's output. Nothing is added to the page.
+  - The button shows stop (■) while the note loads or plays. Tapping it again stops the note; so do playing another note, closing the menu, recording in the menu, the page being hidden (including switching tabs or minimizing the browser), deleting the mark, and turning gmark off. Only one note plays at a time. A note that ends by itself puts the button back to play. A reply or decoded note that arrives after the note was stopped is not played.
+  - A `401` turns gmark off as elsewhere. Any other error reply, a network error or timeout, a decode error, or a missing or failing `AudioContext` shows "voice note cannot be played" for 4 seconds.
 - **Record**: works as on a draft (§6.3), but stopping uploads the note straight away with `POST /marks/M-7/voice` (10-minute timeout). The button shows a spinner while uploading. While recording or uploading, the bin, close, and play buttons are greyed out and ignore taps. Results:
   - `201`: the menu updates from the response.
   - `401`: as in 0001 §7.7.
@@ -596,6 +600,11 @@ Chromium runs with `--use-fake-ui-for-media-stream` and `--use-fake-device-for-m
   - A `413` on upload (answered by `page.route`) shows "voice note not saved".
   - Bin needs two taps, then the mark is gone after a reload too.
   - Close and Escape close it.
+- **Playing voice notes**. The test page wraps `AudioContext` and `AudioBufferSourceNode` only to count contexts and started, stopped, and ended notes; the real APIs still run, except in tests that only need the button, where notes are decoded but not really started.
+  - Play fetches the note with the token header (none without a required token), the button switches to stop and back, closing the menu stops the note, and the page keeps one `AudioContext`. No media element is added to the page.
+  - On a page sent with Gitomat's policy, `Content-Security-Policy: default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; script-src <gmark origin>; connect-src <gmark origin>`, a note plays and the button shows stop; stop returns it to play, and so does a note that ends by itself. A `securitypolicyviolation` listener added with `page.addInitScript` records no violation.
+  - When `page.route` holds the note's reply for over 5 seconds, the `AudioContext` is already made and running before the reply, and the note then plays with no "voice note cannot be played".
+  - Hiding the page with a `visibilitychange` (as when switching tabs) stops a note that is playing, and a note whose download finishes after the page was hidden does not start.
 - **Recording interrupted**. The test page wraps `navigator.mediaDevices.getUserMedia` only to keep the returned tracks and, in one case, to hold back its answer; the real API still runs.
   - While recording in a menu, the mark is deleted through MCP: on the next poll the menu closes, nothing is uploaded, and every track's `readyState` is `"ended"`.
   - While recording on a draft, the token is rotated: on the next `401` the overlay turns off, nothing is posted, and every track is ended.

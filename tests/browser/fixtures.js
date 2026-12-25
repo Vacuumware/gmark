@@ -24,7 +24,8 @@ function freePort() {
 
 // startSite serves tests/browser/pages, with {{GMARK}} replaced by the gmark
 // server's base URL. csp.html comes with a Content-Security-Policy that
-// blocks inline styles and eval, as strict sites send.
+// blocks inline styles and eval, as strict sites send; strict.html comes with
+// Gitomat's policy, which also has no media-src.
 function startSite(getGmarkBase) {
   const server = http.createServer((req, res) => {
     const name = path.basename(new URL(req.url, "http://x").pathname.slice(1) || "index.html");
@@ -37,6 +38,11 @@ function startSite(getGmarkBase) {
     const headers = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" };
     if (name === "csp.html") {
       headers["Content-Security-Policy"] = `style-src 'self'; script-src 'self' ${getGmarkBase()}`;
+    }
+    if (name === "strict.html") {
+      headers["Content-Security-Policy"] =
+        "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; " +
+        `script-src ${getGmarkBase()}; connect-src ${getGmarkBase()}`;
     }
     res.writeHead(200, headers);
     res.end(body);
