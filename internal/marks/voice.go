@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // MaxVoiceBytes is the largest voice note accepted, in bytes (50 MiB).
@@ -62,14 +63,17 @@ type Saved struct {
 	Previews   []Preview   `json:"previews"`
 }
 
-// VoiceNote describes one voice-<k>.<ext> file in a mark's folder. Path is
-// set only for local agents (MCP), never in responses to browsers.
+// VoiceNote describes one voice-<k>.<ext> file in a mark's folder.
+// CreatedAt is the file's modification time: the note is renamed into place
+// when it is saved, so that is when it was saved. Path is set only for local
+// agents (MCP), never in responses to browsers.
 type VoiceNote struct {
-	Number int    `json:"number"`
-	File   string `json:"file"`
-	Type   string `json:"type"`
-	Bytes  int64  `json:"bytes"`
-	Path   string `json:"path,omitempty"`
+	Number    int    `json:"number"`
+	File      string `json:"file"`
+	Type      string `json:"type"`
+	Bytes     int64  `json:"bytes"`
+	CreatedAt string `json:"created_at"`
+	Path      string `json:"path,omitempty"`
 }
 
 // Upload is a voice note written to a temporary file in the marks directory
@@ -265,7 +269,9 @@ func (s *Store) VoiceFile(id string, k int) (string, string, error) {
 }
 
 // withAttachments returns m with the voice notes and previews in its folder.
-// A mark without a folder has empty lists.
+// A mark without a folder has empty lists. A preview whose created_at is
+// missing or not RFC 3339 gets its file's modification time instead, in the
+// result only; the file is not changed.
 func (s *Store) withAttachments(m *Mark) (*Saved, error) {
 	saved := &Saved{Mark: *m, VoiceNotes: []VoiceNote{}, Previews: []Preview{}}
 	folder := s.FolderPath(m.ID)
@@ -280,8 +286,9 @@ func (s *Store) withAttachments(m *Mark) (*Saved, error) {
 		if !e.Type().IsRegular() {
 			continue
 		}
+		path := filepath.Join(folder, e.Name())
 		if k, ok := previewNumber(e.Name()); ok {
-			p, err := readPreview(filepath.Join(folder, e.Name()))
+			p, err := readPreview(path)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue // removed with its mark after the folder was read
 			}
@@ -289,6 +296,16 @@ func (s *Store) withAttachments(m *Mark) (*Saved, error) {
 				return nil, err
 			}
 			p.Number = k
+			if _, err := time.Parse(time.RFC3339, p.CreatedAt); err != nil {
+				info, err := e.Info()
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				if err != nil {
+					return nil, fmt.Errorf("cannot read %s: %v", path, err)
+				}
+				p.CreatedAt = timestamp(info.ModTime())
+			}
 			saved.Previews = append(saved.Previews, p)
 			continue
 		}
@@ -301,11 +318,16 @@ func (s *Store) withAttachments(m *Mark) (*Saved, error) {
 			continue // removed with its mark after the folder was read
 		}
 		if err != nil {
-			return nil, fmt.Errorf("cannot read %s: %v", filepath.Join(folder, e.Name()), err)
+			return nil, fmt.Errorf("cannot read %s: %v", path, err)
 		}
-		saved.VoiceNotes = append(saved.VoiceNotes, VoiceNote{Number: k, File: e.Name(), Type: mt, Bytes: info.Size()})
+		saved.VoiceNotes = append(saved.VoiceNotes, VoiceNote{
+			Number: k, File: e.Name(), Type: mt, Bytes: info.Size(), CreatedAt: timestamp(info.ModTime()),
+		})
 	}
 	sort.Slice(saved.VoiceNotes, func(i, j int) bool { return saved.VoiceNotes[i].Number < saved.VoiceNotes[j].Number })
 	sort.Slice(saved.Previews, func(i, j int) bool { return saved.Previews[i].Number < saved.Previews[j].Number })
 	return saved, nil
 }
+
+// timestamp formats t as gmark stores times: UTC, RFC 3339, whole seconds.
+func timestamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }

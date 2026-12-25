@@ -44,6 +44,7 @@
   var NOT_DELETED = "mark not deleted";
   var DELETE_NOT_CONFIRMED = "delete not confirmed";
   var CANNOT_PLAY = "voice note cannot be played";
+  var RFC3339 = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/;
 
   var HOST_STYLE = {
     all: "initial",
@@ -57,9 +58,14 @@
     "z-index": "2147483647"
   };
 
+  // System fonts only: no font is ever downloaded, so a page's font-src
+  // does not matter.
+  var MONO = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+  var SANS = "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
+
   var STYLES = [
     "* { box-sizing: border-box; }",
-    ".gmark-root { font: 13px/1.3 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; color: #fff; }",
+    ".gmark-root { font: 13px/1.3 " + SANS + "; color: #fff; }",
     ".gmark-marks { position: fixed; inset: 0; overflow: hidden; pointer-events: none; }",
     ".gmark-mark { position: absolute; border: 2px solid #e5484d; border-radius: 2px; pointer-events: none; }",
     // The transparent padding makes a tap area of at least 32 x 32 pixels
@@ -115,26 +121,42 @@
     "  animation: gmark-spin 0.8s linear infinite; }",
     "@keyframes gmark-spin { to { transform: rotate(360deg); } }",
     ".gmark-down .gmark-button { display: none; }",
-    ".gmark-msg { position: fixed; display: none; max-width: 220px; padding: 6px 10px; border-radius: 6px;",
-    "  background: #1c1c1c; color: #fff; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3); pointer-events: none; }",
+    ".gmark-msg { position: fixed; display: none; max-width: 220px; padding: 8px 12px; border: 1px solid #3a3a3a;",
+    "  border-radius: 8px; background: #161616; color: #f5f5f5; line-height: 1.4;",
+    "  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4); pointer-events: none; }",
     ".gmark-msg.gmark-show { display: block; }",
+    // A crisp border and a deep shadow set the panel apart from any page.
     ".gmark-panel { position: fixed; left: 8px; right: 8px; display: none; max-height: calc(50% - 16px);",
-    "  overflow: auto; padding: 12px; border-radius: 8px; background: #1c1c1c; color: #fff;",
-    "  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.4); pointer-events: auto; touch-action: manipulation;",
-    "  -webkit-tap-highlight-color: transparent; }",
+    "  overflow: auto; padding: 16px 20px 20px; border: 1px solid #3a3a3a; border-radius: 12px;",
+    "  background: #161616; color: #f5f5f5; font-size: 14px; line-height: 1.5;",
+    "  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5), 0 8px 28px rgba(0, 0, 0, 0.5); pointer-events: auto;",
+    "  touch-action: manipulation; -webkit-tap-highlight-color: transparent; }",
     ".gmark-at-bottom { bottom: calc(8px + env(safe-area-inset-bottom, 0px)); }",
     ".gmark-at-top { top: calc(8px + env(safe-area-inset-top, 0px)); }",
     ".gmark-menu .gmark-panel, .gmark-menu-recording .gmark-panel, .gmark-menu-uploading .gmark-panel,",
     ".gmark-deleting .gmark-panel { display: block; }",
     ".gmark-menu .gmark-button, .gmark-menu-recording .gmark-button, .gmark-menu-uploading .gmark-button,",
     ".gmark-deleting .gmark-button { display: none; }",
-    ".gmark-title { margin: 0 0 8px; font-size: 15px; font-weight: 600; }",
-    ".gmark-list { margin: 0 0 8px; padding: 0; list-style: none; }",
-    ".gmark-list li { display: flex; align-items: center; gap: 8px; min-height: 36px; overflow-wrap: anywhere; }",
-    ".gmark-empty { margin: 0 0 8px; color: #aaa; }",
+    // The negative margins put the close button's 44-pixel tap area in the
+    // panel's top-right corner while the heading keeps the panel's padding.
+    ".gmark-head { display: flex; align-items: center; justify-content: space-between; gap: 12px;",
+    "  margin: -8px -14px 12px 0; padding-bottom: 8px; border-bottom: 1px solid #2c2c2c; }",
+    ".gmark-title { margin: 0; font: 600 16px/1.2 " + MONO + "; letter-spacing: 0.02em; }",
+    ".gmark-close { flex: none; width: 44px; height: 44px; margin: 0; padding: 0; border: 0; border-radius: 8px;",
+    "  background: transparent; color: #a0a0a0; cursor: pointer; }",
+    ".gmark-close .gmark-icon { width: 20px; height: 20px; }",
+    ".gmark-menu .gmark-close:hover { color: #fff; }",
+    ".gmark-list { margin: 0 0 16px; padding: 0; list-style: none; }",
+    ".gmark-list li { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 6px 0;",
+    "  overflow-wrap: anywhere; }",
+    ".gmark-list li + li { border-top: 1px solid #242424; }",
+    ".gmark-label, .gmark-num { font: 13px/1.5 " + MONO + "; }",
+    ".gmark-num { flex: none; min-width: 32px; color: #a0a0a0; text-align: center; }",
+    ".gmark-empty { margin: 4px 0 16px; color: #a0a0a0; }",
     ".gmark-play { flex: none; width: 32px; height: 32px; margin: 0; padding: 0; border: 2px solid #fff;",
     "  border-radius: 50%; background: transparent; color: #fff; font: 12px/1 system-ui, sans-serif; cursor: pointer; }",
-    ".gmark-actions { display: flex; gap: 12px; align-items: center; justify-content: flex-end; }",
+    ".gmark-actions { display: flex; gap: 12px; align-items: center; justify-content: flex-end;",
+    "  padding-top: 16px; border-top: 1px solid #2c2c2c; }",
     ".gmark-tool { flex: none; width: 44px; height: 44px; margin: 0; padding: 0; border: 2px solid #fff;",
     "  border-radius: 22px; background: #fff; color: #1c1c1c; font: 600 18px/1 system-ui, sans-serif; cursor: pointer; }",
     ".gmark-icon { display: block; width: 22px; height: 22px; margin: auto; fill: none; stroke: currentColor;",
@@ -147,7 +169,7 @@
     "  font-size: 14px; }",
     ".gmark-menu-recording .gmark-bin, .gmark-menu-recording .gmark-close, .gmark-menu-recording .gmark-play,",
     ".gmark-menu-uploading .gmark-bin, .gmark-menu-uploading .gmark-close, .gmark-menu-uploading .gmark-play,",
-    ".gmark-deleting .gmark-tool, .gmark-deleting .gmark-play { opacity: 0.5; cursor: default; }"
+    ".gmark-deleting .gmark-tool, .gmark-deleting .gmark-close, .gmark-deleting .gmark-play { opacity: 0.5; cursor: default; }"
   ].join("\n");
 
   // Events on overlay controls never reach page listeners in the bubble phase.
@@ -1432,58 +1454,96 @@
     p.className = "gmark-panel gmark-at-" + menu.place;
     p.textContent = "";
 
+    var head = div("gmark-head");
     var title = document.createElement("h2");
     title.className = "gmark-title";
     title.textContent = m.id;
-    p.appendChild(title);
+    var close = document.createElement("button");
+    close.type = "button";
+    close.className = "gmark-close";
+    close.appendChild(icon("M6 6l12 12M18 6L6 18"));
+    close.addEventListener("click", onCloseMenu);
+    setLabel(close, "gmark: close menu");
+    head.append(title, close);
+    p.appendChild(head);
 
-    var voices = m.voice_notes || [];
     ui.plays = [];
-    p.appendChild(
-      itemList(voices, "No voice notes", function (li, v) {
-        var play = document.createElement("button");
-        play.type = "button";
-        play.className = "gmark-play";
-        play.addEventListener("click", function () {
-          onPlay(v.number);
-        });
-        ui.plays.push({ k: v.number, el: play });
-        var label = document.createElement("span");
-        label.textContent = "Voice note " + v.number;
-        li.append(play, label);
-      })
-    );
-    p.appendChild(
-      itemList(m.previews || [], "No previews", function (li, v) {
-        li.textContent = v.number + ". " + v.summary;
-      })
-    );
+    var items = timeline(m);
+    if (!items.length) {
+      var none = document.createElement("p");
+      none.className = "gmark-empty";
+      none.textContent = "No voice notes or previews";
+      p.appendChild(none);
+    } else {
+      var ul = document.createElement("ul");
+      ul.className = "gmark-list";
+      items.forEach(function (entry) {
+        var li = document.createElement("li");
+        if (entry.voice) voiceRow(li, entry.item);
+        else previewRow(li, entry.item);
+        ul.appendChild(li);
+      });
+      p.appendChild(ul);
+    }
 
     var actions = div("gmark-actions");
     ui.menuRecord = tool("gmark-mrecord", "", onMenuRecord);
     ui.bin = tool("gmark-bin", "", onBin);
-    var close = tool("gmark-close", "\u00d7", onCloseMenu);
-    setLabel(close, "gmark: close menu");
-    actions.append(ui.menuRecord, ui.bin, close);
+    actions.append(ui.menuRecord, ui.bin);
     p.appendChild(actions);
     updateMenuButtons();
   }
 
-  function itemList(items, empty, fill) {
-    if (!items.length) {
-      var none = document.createElement("p");
-      none.className = "gmark-empty";
-      none.textContent = empty;
-      return none;
-    }
-    var ul = document.createElement("ul");
-    ul.className = "gmark-list";
-    items.forEach(function (item) {
-      var li = document.createElement("li");
-      fill(li, item);
-      ul.appendChild(li);
+  function voiceRow(li, v) {
+    var play = document.createElement("button");
+    play.type = "button";
+    play.className = "gmark-play";
+    play.addEventListener("click", function () {
+      onPlay(v.number);
     });
-    return ul;
+    ui.plays.push({ k: v.number, el: play });
+    li.append(play, span("gmark-label", "Voice note " + v.number));
+  }
+
+  // previewRow reads "<k>. <summary>". The space between the two spans is
+  // not drawn in the flex row, where the gap spaces them, but keeps the
+  // row's text whole.
+  function previewRow(li, v) {
+    li.append(span("gmark-num", v.number + "."), " ", span("gmark-summary", v.summary));
+  }
+
+  function span(className, text) {
+    var el = document.createElement("span");
+    el.className = className;
+    el.textContent = text;
+    return el;
+  }
+
+  // timeline lists a mark's voice notes and previews together, oldest first.
+  // Within the same second a voice note comes before a preview, and a lower
+  // number first. If any item has no usable created_at, as from an older
+  // server, all voice notes come first and then all previews, each by number.
+  function timeline(m) {
+    var items = [];
+    (m.voice_notes || []).forEach(function (v) {
+      items.push({ voice: true, item: v, at: seconds(v.created_at) });
+    });
+    (m.previews || []).forEach(function (v) {
+      items.push({ voice: false, item: v, at: seconds(v.created_at) });
+    });
+    var timed = items.every(function (e) {
+      return e.at !== null;
+    });
+    return items.sort(function (a, b) {
+      return (timed ? a.at - b.at : 0) || (a.voice === b.voice ? 0 : a.voice ? -1 : 1) || a.item.number - b.item.number;
+    });
+  }
+
+  // seconds returns an RFC 3339 time as whole seconds since 1970, or null.
+  function seconds(text) {
+    if (typeof text !== "string" || !RFC3339.test(text)) return null;
+    var ms = Date.parse(text);
+    return isNaN(ms) ? null : Math.floor(ms / 1000);
   }
 
   function tool(className, text, onClick) {
@@ -1498,6 +1558,14 @@
   // binIcon draws an outline bin: a lid line with a handle, a body with
   // rounded bottom corners, and two lines inside.
   function binIcon() {
+    return icon(
+      "M3 6h18M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6" +
+        "M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13M10 11v6M14 11v6"
+    );
+  }
+
+  // icon draws an outline icon from one SVG path on a 24 x 24 grid.
+  function icon(d) {
     var ns = "http://www.w3.org/2000/svg";
     var svg = document.createElementNS(ns, "svg");
     svg.setAttribute("class", "gmark-icon");
@@ -1505,11 +1573,7 @@
     svg.setAttribute("aria-hidden", "true");
     svg.setAttribute("focusable", "false");
     var path = document.createElementNS(ns, "path");
-    path.setAttribute(
-      "d",
-      "M3 6h18M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6" +
-        "M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13M10 11v6M14 11v6"
-    );
+    path.setAttribute("d", d);
     svg.appendChild(path);
     return svg;
   }

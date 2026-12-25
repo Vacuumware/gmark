@@ -3,10 +3,13 @@ package mcp
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vacuumware/gmark/internal/marks"
 )
@@ -87,6 +90,56 @@ func TestListMarksHasVoiceNotesAndPreviewsOnEveryMark(t *testing.T) {
 	}
 	if n := len(list[1]["voice_notes"].([]any)); n != 2 {
 		t.Errorf("M-2 has %d voice notes, want 2", n)
+	}
+}
+
+func TestVoiceNotesCarryCreatedAtFromTheirFile(t *testing.T) {
+	s, dir := newServerWithVoice(t)
+	for i, at := range []time.Time{
+		time.Date(2026, 12, 24, 9, 30, 15, 900e6, time.UTC),
+		time.Date(2026, 12, 24, 12, 31, 0, 0, time.FixedZone("UTC+3", 3*60*60)),
+	} {
+		if err := os.Chtimes(filepath.Join(dir, "marks", "M-2", fmt.Sprintf("voice-%d.webm", i+1)), at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"2026-12-24T09:30:15Z", "2026-12-24T09:31:00Z"}
+
+	got, isErr := call(t, s, "get_mark", `{"id":"M-2"}`)
+	if isErr {
+		t.Fatalf("get_mark error: %q", got)
+	}
+	listed, isErr := call(t, s, "list_marks", `{}`)
+	if isErr {
+		t.Fatalf("list_marks error: %q", listed)
+	}
+	var one map[string]any
+	var list []map[string]any
+	if err := json.Unmarshal([]byte(got), &one); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(listed), &list); err != nil || len(list) != 2 {
+		t.Fatalf("list_marks = %s, %v", listed, err)
+	}
+	for name, m := range map[string]map[string]any{"get_mark": one, "list_marks": list[1]} {
+		notes, _ := m["voice_notes"].([]any)
+		if len(notes) != 2 {
+			t.Fatalf("%s: voice_notes = %v", name, m["voice_notes"])
+		}
+		for i, n := range notes {
+			note := n.(map[string]any)
+			var keys []string
+			for k := range note {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			if !slices.Equal(keys, []string{"bytes", "created_at", "file", "number", "path", "type"}) {
+				t.Errorf("%s: voice note fields = %v", name, keys)
+			}
+			if note["created_at"] != want[i] {
+				t.Errorf("%s: voice-%d created_at = %v, want %s", name, i+1, note["created_at"], want[i])
+			}
+		}
 	}
 }
 

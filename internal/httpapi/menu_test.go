@@ -122,7 +122,7 @@ func TestAddVoiceNote(t *testing.T) {
 		{Number: 1, File: "voice-1.ogg", Type: "audio/ogg", Bytes: 5},
 		{Number: 2, File: "voice-2.webm", Type: "audio/webm", Bytes: 11},
 	}
-	if got.ID != "M-1" || got.Element == nil || !slices.Equal(got.VoiceNotes, want) || got.Previews == nil {
+	if got.ID != "M-1" || got.Element == nil || !slices.Equal(noTimes(t, got.VoiceNotes), want) || got.Previews == nil {
 		t.Errorf("reply = %s", rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), `"path"`) || strings.Contains(rec.Body.String(), s.dir) {

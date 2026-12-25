@@ -104,7 +104,7 @@ func (s *Store) Propose(id string, p Preview) (*Preview, error) {
 			p.SchemaVersion = SchemaVersion
 			p.Number = k
 			p.Order = order + 1
-			p.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+			p.CreatedAt = timestamp(time.Now())
 			if p.Script != "" {
 				p.GUID, err = newGUID()
 			}
@@ -194,14 +194,29 @@ func (s *Store) assignGUIDs(list []*Saved) {
 			if err != nil {
 				return
 			}
-			p.GUID = guid
-			data, err := json.MarshalIndent(p, "", "  ")
+			// The file is read again so that only the guid is added: p may
+			// hold values filled in for the response only, such as a
+			// created_at taken from the file's modification time.
+			path := filepath.Join(folder, previewName(p.Number))
+			info, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			stored, err := readPreview(path)
+			if err != nil || stored.Script == "" || stored.GUID != "" {
+				continue
+			}
+			stored.GUID = guid
+			data, err := json.MarshalIndent(stored, "", "  ")
 			if err != nil {
 				continue
 			}
 			if err := s.replaceFile(folder, previewTempName, previewName(p.Number), append(data, '\n')); err != nil {
 				continue
 			}
+			// The new file keeps the old modification time, which stands in
+			// for a missing or unusable created_at on every later read.
+			os.Chtimes(path, time.Time{}, info.ModTime())
 			// The file holds the guid now. If this fsync fails and a power
 			// loss then drops the guid, the next read assigns another.
 			syncDir(folder)

@@ -81,6 +81,21 @@ func (s *testServer) wantNothingSaved() {
 	}
 }
 
+// noTimes checks that each note's created_at is UTC RFC 3339 in whole
+// seconds, and returns a copy of notes without it, for comparing the rest.
+func noTimes(t *testing.T, notes []marks.VoiceNote) []marks.VoiceNote {
+	t.Helper()
+	out := slices.Clone(notes)
+	for i := range out {
+		at, err := time.Parse(time.RFC3339, out[i].CreatedAt)
+		if err != nil || at.UTC().Format(time.RFC3339) != out[i].CreatedAt {
+			t.Errorf("voice note %d created_at = %q, want UTC RFC 3339 in whole seconds", out[i].Number, out[i].CreatedAt)
+		}
+		out[i].CreatedAt = ""
+	}
+	return out
+}
+
 func setFailpoint(t *testing.T, fail string) *[]string {
 	t.Helper()
 	var steps []string
@@ -115,7 +130,7 @@ func TestPostMultipartSavesVoiceNotes(t *testing.T) {
 		{Number: 1, File: "voice-1.webm", Type: "audio/webm", Bytes: 10},
 		{Number: 2, File: "voice-2.ogg", Type: "audio/ogg", Bytes: 6},
 	}
-	if got.ID != "M-1" || !slices.Equal(got.VoiceNotes, want) || got.Previews == nil {
+	if got.ID != "M-1" || !slices.Equal(noTimes(t, got.VoiceNotes), want) || got.Previews == nil {
 		t.Errorf("saved = %+v", got)
 	}
 	folder := filepath.Join(config.MarksDir(s.dir), "M-1")
@@ -131,7 +146,7 @@ func TestPostMultipartSavesVoiceNotes(t *testing.T) {
 	list := s.list(pageURL)
 	wantStatus(t, list, http.StatusOK)
 	var listed []marks.Saved
-	if err := json.Unmarshal(list.Body.Bytes(), &listed); err != nil || len(listed) != 1 || !slices.Equal(listed[0].VoiceNotes, want) {
+	if err := json.Unmarshal(list.Body.Bytes(), &listed); err != nil || len(listed) != 1 || !slices.Equal(noTimes(t, listed[0].VoiceNotes), want) {
 		t.Errorf("list = %s, %v", list.Body.String(), err)
 	}
 	if strings.Contains(list.Body.String(), `"path"`) {
@@ -167,6 +182,51 @@ func TestEveryMarkHasVoiceNotesAndPreviewsArrays(t *testing.T) {
 		}
 		if _, ok := m["previews"].([]any); !ok {
 			t.Errorf("%v: previews = %v", m["id"], m["previews"])
+		}
+	}
+}
+
+func TestVoiceNotesCarryCreatedAtFromTheirFile(t *testing.T) {
+	s := newTestServer(t)
+	wantStatus(t, s.postParts(part{"mark", "", elementBody}, voicePart("audio/webm", "first")), http.StatusCreated)
+	at := time.Date(2026, 12, 24, 9, 30, 15, 250e6, time.UTC)
+	if err := os.Chtimes(filepath.Join(s.folder("M-1"), "voice-1.webm"), at, at); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Truncate(time.Second)
+	rec := s.addVoice("M-1", "audio/ogg", "second")
+	wantStatus(t, rec, http.StatusCreated)
+
+	for name, body := range map[string][]byte{"POST voice": rec.Body.Bytes(), "GET /marks": s.list(pageURL).Body.Bytes()} {
+		var m map[string]any
+		if name == "GET /marks" {
+			var list []map[string]any
+			if err := json.Unmarshal(body, &list); err != nil || len(list) != 1 {
+				t.Fatalf("%s: %s, %v", name, body, err)
+			}
+			m = list[0]
+		} else if err := json.Unmarshal(body, &m); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		notes, _ := m["voice_notes"].([]any)
+		if len(notes) != 2 {
+			t.Fatalf("%s: voice_notes = %v", name, m["voice_notes"])
+		}
+		first := notes[0].(map[string]any)
+		var keys []string
+		for k := range first {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		if !slices.Equal(keys, []string{"bytes", "created_at", "file", "number", "type"}) {
+			t.Errorf("%s: voice note fields = %v", name, keys)
+		}
+		if first["created_at"] != "2026-12-24T09:30:15Z" {
+			t.Errorf("%s: voice-1 created_at = %v", name, first["created_at"])
+		}
+		second, err := time.Parse(time.RFC3339, notes[1].(map[string]any)["created_at"].(string))
+		if err != nil || second.Before(start) || second.After(time.Now()) {
+			t.Errorf("%s: voice-2 created_at = %v, %v", name, notes[1], err)
 		}
 	}
 }

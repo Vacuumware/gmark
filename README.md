@@ -116,11 +116,10 @@ If a save fails, the draft stays with its recordings so you can try again. If th
 
 Tap a saved mark's number badge to open its menu. It shows:
 
-- its voice notes, each with a play button
-- the agent's previews, by number and summary
+- at the top, the mark's ID and **close** (×) at the right; Escape also closes it
+- one list of its voice notes, each with a play button, and the agent's previews, by number and summary, oldest first
 - **record**: add another voice note; it is uploaded when you stop
 - **bin**: tap once, then tap "delete M-7?" again to delete the mark with its voice notes and previews
-- **close**, or Escape
 
 The rest of a mark lets taps through to the page. Only its badge opens the menu.
 

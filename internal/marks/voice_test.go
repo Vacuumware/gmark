@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // setFailpoint records every step in steps and fails the steps in fail.
@@ -60,6 +61,21 @@ func readString(t *testing.T, path string) string {
 	return string(data)
 }
 
+// noTimes checks that each note's created_at is UTC RFC 3339 in whole
+// seconds, and returns a copy of notes without it, for comparing the rest.
+func noTimes(t *testing.T, notes []VoiceNote) []VoiceNote {
+	t.Helper()
+	out := slices.Clone(notes)
+	for i := range out {
+		at, err := time.Parse(time.RFC3339, out[i].CreatedAt)
+		if err != nil || at.UTC().Format(time.RFC3339) != out[i].CreatedAt {
+			t.Errorf("voice note %d created_at = %q, want UTC RFC 3339 in whole seconds", out[i].Number, out[i].CreatedAt)
+		}
+		out[i].CreatedAt = ""
+	}
+	return out
+}
+
 func TestVoiceExt(t *testing.T) {
 	for in, want := range map[string]string{
 		"audio/webm":             ".webm",
@@ -91,7 +107,7 @@ func TestCreateWithVoiceNotes(t *testing.T) {
 		{Number: 1, File: "voice-1.webm", Type: "audio/webm", Bytes: 11},
 		{Number: 2, File: "voice-2.ogg", Type: "audio/ogg", Bytes: 6},
 	}
-	if !reflect.DeepEqual(saved.VoiceNotes, want) {
+	if !reflect.DeepEqual(noTimes(t, saved.VoiceNotes), want) {
 		t.Errorf("voice notes = %+v, want %+v", saved.VoiceNotes, want)
 	}
 	if saved.Previews == nil || len(saved.Previews) != 0 {
@@ -288,7 +304,7 @@ func TestOrphanFolderNumberIsNeverReused(t *testing.T) {
 			{Number: 1, File: "voice-1.webm", Type: "audio/webm", Bytes: 7},
 			{Number: 2, File: "voice-2.webm", Type: "audio/webm", Bytes: 7},
 		}
-		if m.ID != "M-6" || !reflect.DeepEqual(m.VoiceNotes, want) || len(m.Previews) != 0 {
+		if m.ID != "M-6" || !reflect.DeepEqual(noTimes(t, m.VoiceNotes), want) || len(m.Previews) != 0 {
 			t.Errorf("new mark = %s with %+v %v", m.ID, m.VoiceNotes, m.Previews)
 		}
 		for i, name := range []string{"voice-1.webm", "voice-2.webm"} {
@@ -553,7 +569,7 @@ func TestAddVoiceNumbersNotesPerMark(t *testing.T) {
 		{Number: 1, File: "voice-1.webm", Type: "audio/webm", Bytes: 1},
 		{Number: 2, File: "voice-2.ogg", Type: "audio/ogg", Bytes: 6},
 	}
-	if saved.ID != "M-1" || !reflect.DeepEqual(saved.VoiceNotes, want) || saved.Previews == nil {
+	if saved.ID != "M-1" || !reflect.DeepEqual(noTimes(t, saved.VoiceNotes), want) || saved.Previews == nil {
 		t.Errorf("AddVoice = %+v", saved)
 	}
 	// M-2 has no folder yet; its first note is voice-1.
@@ -561,7 +577,7 @@ func TestAddVoiceNumbersNotesPerMark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []VoiceNote{{Number: 1, File: "voice-1.m4a", Type: "audio/mp4", Bytes: 1}}; !reflect.DeepEqual(saved.VoiceNotes, want) {
+	if want := []VoiceNote{{Number: 1, File: "voice-1.m4a", Type: "audio/mp4", Bytes: 1}}; !reflect.DeepEqual(noTimes(t, saved.VoiceNotes), want) {
 		t.Errorf("M-2 voice notes = %+v", saved.VoiceNotes)
 	}
 	if got := readString(t, filepath.Join(s.FolderPath("M-1"), "voice-2.ogg")); got != "second" {
@@ -765,5 +781,131 @@ func TestBadPreviewFileFailsTheReadAndNamesIt(t *testing.T) {
 	}
 	if _, err := s.List(""); err == nil || !strings.Contains(err.Error(), bad) {
 		t.Errorf("List error = %v, want one naming %s", err, bad)
+	}
+}
+
+// fileStates returns each file in folder with its modification time and
+// contents, to check that a read changed nothing.
+func fileStates(t *testing.T, folder string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]string{}
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		states[e.Name()] = info.ModTime().String() + " " + readString(t, filepath.Join(folder, e.Name()))
+	}
+	return states
+}
+
+func setTime(t *testing.T, path string, at time.Time) {
+	t.Helper()
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVoiceNoteCreatedAtIsItsFileTime(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Create(decoded(t, elementBody), mustUpload(t, s, "a", ".webm"), mustUpload(t, s, "b", ".ogg")); err != nil {
+		t.Fatal(err)
+	}
+	folder := s.FolderPath("M-1")
+	setTime(t, filepath.Join(folder, "voice-1.webm"), time.Date(2026, 12, 24, 11, 30, 15, 789e6, time.FixedZone("UTC+2", 2*60*60)))
+	setTime(t, filepath.Join(folder, "voice-2.ogg"), time.Date(2026, 12, 24, 9, 31, 0, 0, time.UTC))
+	before := fileStates(t, folder)
+	markFile := readString(t, s.Path("M-1"))
+
+	want := []string{"2026-12-24T09:30:15Z", "2026-12-24T09:31:00Z"}
+	m, err := s.Get("M-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.List("")
+	if err != nil || len(list) != 1 {
+		t.Fatalf("List = %v, %v", list, err)
+	}
+	for _, got := range [][]VoiceNote{m.VoiceNotes, list[0].VoiceNotes} {
+		if len(got) != 2 || got[0].CreatedAt != want[0] || got[1].CreatedAt != want[1] {
+			t.Errorf("voice notes = %+v, want created_at %v", got, want)
+		}
+	}
+	if after := fileStates(t, folder); !reflect.DeepEqual(after, before) {
+		t.Errorf("reading changed the folder:\nbefore %v\nafter  %v", before, after)
+	}
+	if readString(t, s.Path("M-1")) != markFile {
+		t.Error("reading changed the mark file")
+	}
+}
+
+func TestPreviewWithoutUsableCreatedAtUsesItsFileTime(t *testing.T) {
+	s := newStore(t)
+	mustCreate(t, s, elementBody)
+	folder := s.FolderPath("M-1")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{
+		`{"schema_version":1,"number":1,"order":1,"summary":"none","css":"a{}","script":""}`,
+		`{"schema_version":1,"number":2,"order":2,"created_at":"yesterday","summary":"bad","css":"a{}","script":""}`,
+		`{"schema_version":1,"number":3,"order":3,"created_at":"2026-12-24T08:00:00Z","summary":"good","css":"a{}","script":""}`,
+		`{"schema_version":1,"number":4,"order":4,"summary":"script","css":"","script":"document.title='x'"}`,
+	}
+	for i, content := range files {
+		path := filepath.Join(folder, previewName(i+1))
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setTime(t, path, time.Date(2026, 12, 24, 10, i, 30, 500e6, time.UTC))
+	}
+	before := fileStates(t, folder)
+
+	m, err := s.Get("M-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"2026-12-24T10:00:30Z", "2026-12-24T10:01:30Z", "2026-12-24T08:00:00Z", "2026-12-24T10:03:30Z"}
+	if len(m.Previews) != 4 {
+		t.Fatalf("previews = %+v", m.Previews)
+	}
+	for i, p := range m.Previews {
+		if p.CreatedAt != want[i] {
+			t.Errorf("preview %d created_at = %q, want %q", p.Number, p.CreatedAt, want[i])
+		}
+	}
+
+	// The CSS previews are untouched. The script preview gets only its guid
+	// stored; no time is written into it.
+	after := fileStates(t, folder)
+	for _, name := range []string{"preview-1.json", "preview-2.json", "preview-3.json"} {
+		if after[name] != before[name] {
+			t.Errorf("%s changed: %s", name, after[name])
+		}
+	}
+	stored, err := readPreview(filepath.Join(folder, "preview-4.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.CreatedAt != "" || stored.GUID != m.Previews[3].GUID || !ValidGUID(stored.GUID) {
+		t.Errorf("preview-4.json = %+v, want only a guid added", stored)
+	}
+
+	// Storing the guid keeps the file's modification time, so later reads
+	// give the same created_at as the first.
+	for range 2 {
+		again, err := s.Get("M-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, p := range again.Previews {
+			if p.CreatedAt != want[i] {
+				t.Errorf("later read: preview %d created_at = %q, want %q", p.Number, p.CreatedAt, want[i])
+			}
+		}
 	}
 }

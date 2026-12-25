@@ -88,7 +88,7 @@ Wherever a mark is returned (from `GET /marks`, the new endpoints, `list_marks`,
 
 ```json
 "voice_notes": [
-  { "number": 1, "file": "voice-1.webm", "type": "audio/webm", "bytes": 48211 }
+  { "number": 1, "file": "voice-1.webm", "type": "audio/webm", "bytes": 48211, "created_at": "2026-12-23T09:58:12Z" }
 ],
 "previews": [
   { "schema_version": 1, "number": 1, "order": 3, "created_at": "...", "summary": "...", "css": "...", "script": "" },
@@ -99,6 +99,9 @@ Wherever a mark is returned (from `GET /marks`, the new endpoints, `list_marks`,
 - Each script preview carries its `guid`, so the overlay can load the script (§6.8). It is never put into the notify command's arguments, environment, or message (§7).
 
 - Both are ordered by number. Within one mark, `number` and `order` rise together. Both are empty arrays when the mark has no folder.
+- Each voice note has `created_at` (UTC, RFC 3339, whole seconds, like previews): the voice file's modification time, read when the mark is listed. The file is renamed into place when the note is saved, so that is when it was saved. There is no sidecar file, and voice files are stored as before.
+- If a preview file has no `created_at`, or one that is not RFC 3339, the response gives that file's modification time instead, in the same form. The file is not changed. When a guid is later stored in such a file (§3.4), only the guid is added, and the file keeps its modification time, so later reads give the same `created_at`.
+- These times are read by the same store code for `GET /marks`, the voice and create replies, `list_marks`, and `get_mark`. Reading them never writes a file.
 - In MCP results only, each voice note also has `path`, the absolute path of the file, so a local agent can open it. HTTP responses to browsers never include filesystem paths.
 - If a preview file cannot be parsed, reading that mark fails with an error that names the file, as 0001 §8 does for mark files.
 
@@ -354,11 +357,12 @@ The same cleanup runs on `pagehide`. The recorder and tracks are kept in one pla
 
 - The menu is a panel across the full width of the viewport (with an 8-pixel margin), inside the overlay's shadow root.
 - When the menu opens, the overlay reads the badge's current position on screen. If the badge's centre is in the top half of the viewport, the panel sits at the bottom; otherwise it sits at the top. It does not move while open.
-- Contents, all written with `textContent`:
-  - A heading: "M-7".
-  - Voice notes: one row per note, "Voice note 1", with a play button. Or "No voice notes".
-  - Previews: one row per preview, "1. <summary>". Or "No previews".
-  - Buttons: record (red outline, red dot), bin (a dark outline bin icon, drawn as inline SVG), and close (×). All three are white circles, 44 × 44 CSS pixels.
+- Contents, top to bottom, all written with `textContent`:
+  - A header: the heading "M-7" on the left, and the close button at the top right. Close is a quiet × icon drawn as inline SVG, with no fill or border, so it does not compete with record and bin. Its tap target is 44 × 44 CSS pixels and its accessible name is "gmark: close menu".
+  - One list of the mark's voice notes and previews together, oldest first, so it reads as a back-and-forth: for example "Voice note 1", "1. <summary>", "Voice note 2", "2. <summary>". A voice note row has a play button and "Voice note 1"; a preview row is "1. <summary>". There are no bubbles, avatars, or times shown. A mark with neither shows one line, "No voice notes or previews".
+  - The action row: record (red outline, red dot) and bin (a dark outline bin icon, drawn as inline SVG), white circles of 44 × 44 CSS pixels, at the right. The left of the row is kept free for a later per-mark control.
+- **List order**: by `created_at` (§2.4), compared in whole seconds. Within the same second a voice note comes before a preview, and between two of the same kind the lower number comes first. If any voice note or preview has no usable `created_at` (for example from an older server), the list falls back to all voice notes, then all previews, each by number. This order is only for the list; previews are still applied by `order` (§6.8).
+- **Look**: the panel reads as gmark's own developer overlay on top of any site. The heading and short labels ("Voice note 1", preview numbers) use the system monospace stack `ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`; summaries and messages use the system sans-serif. The panel is dark with a 1-pixel border and a deep shadow, has 16 to 20 pixels of padding, a line height of 1.5, rows at least 44 pixels high with a thin line between them, and space around the header and above the action row. It keeps its maximum height (half the viewport less the margins) and scrolls. Only system fonts are used, so nothing is downloaded and a strict page Content-Security-Policy does not affect it.
 - While the menu is open, the corner button is hidden. The page stays usable outside the panel.
 - **Play**: plays the note with the Web Audio API, so it works on pages with a strict Content-Security-Policy: no media element or `blob:` URL is used, so the page's `media-src` does not apply, and the download only needs `connect-src`.
   - Inside the tap, before the download, the overlay makes the page's one `AudioContext` (`AudioContext` or `webkitAudioContext`) or reuses it, and resumes it if it is suspended. This keeps the tap's user gesture, so a slow download still plays.
@@ -527,11 +531,14 @@ The same tools on stdio (`gmark mcp`) and on `/mcp` (§5).
   - Mark files never contain `voice_notes` or `previews`.
   - `Propose` stores a fresh version 4 `guid` for each script preview and none for a CSS-only preview. `PreviewScript` finds it, and returns "not found" for a malformed or unknown guid, after the mark is deleted, and for an orphan folder.
   - A script preview stored without a `guid` gets one stored the first time `List` or `Get` reads it, with its other fields kept and no temporary file left; later reads return the same guid.
+  - Each voice note's `created_at` is its file's modification time in UTC, RFC 3339, whole seconds (a time with a fraction and another zone is cut and converted), from `Get` and `List`. Reading changes no file.
+  - A preview without `created_at`, or with one that is not RFC 3339, is returned with its file's modification time; one with a valid `created_at` keeps it. The CSS preview files are unchanged afterwards, and a script preview without a guid gets only its guid stored, without a time, and keeps its modification time, so repeated reads return the same `created_at`.
   - With the mark folder, `marks/`, the data directory, and `marks.lock` made read-only, `List` and `Get` still succeed and return the preview without a `guid`; once writable again, the next `List` stores one. The same holds when `marks.lock` is missing: no `marks.lock` is created while the directory is read-only.
   - While a writer holds the exclusive lock, `List` waits for it.
 - **HTTP**:
   - `/preview/<guid>.js` gives `200` with the wrapped script (§4.7) and its headers, with no token and with no, a listed, or an unlisted `Origin`, with and without `"require_token": false`, and no CORS headers. `HEAD` works; `POST` gives `405`. Malformed addresses, upper-case or unknown guids, and the guid of a deleted mark give `404`.
   - `GET /marks` gives a guid to a script preview stored without one, and that guid then serves the script.
+  - Voice notes in `GET /marks` and in the `POST /marks/M-<n>/voice` reply have exactly `number`, `file`, `type`, `bytes`, and `created_at`, which is the file's modification time.
   - Multipart `POST /marks`: `mark` must come first; zero voice parts and more than 10 voice parts are rejected; a part over 50 MiB gives `413`; an unsupported type gives `415`; on errors nothing is saved and no temporary files remain.
   - JSON `POST /marks` still works.
   - The first multipart `POST /marks` on a fresh data directory, before any mark exists, gets `201`.
@@ -554,6 +561,7 @@ The same tools on stdio (`gmark mcp`) and on `/mcp` (§5).
 - **MCP**:
   - `propose_preview`: valid proposals are stored with `number` and `order`; a missing summary, a line break in the summary, empty `css` and `script` together, over 64 KiB, the token in any field, an unknown argument, or a missing mark are rejected.
   - `get_mark` lists voice notes with absolute `path`, and previews.
+  - In `get_mark` and `list_marks`, voice notes have exactly `number`, `file`, `type`, `bytes`, `created_at` (the file's modification time, in UTC), and `path`.
   - `propose_preview`, `get_mark`, and `list_marks` show the `guid` of a script preview.
   - `delete_mark` removes the folder.
 - **Notify**:
@@ -600,6 +608,12 @@ Chromium runs with `--use-fake-ui-for-media-stream` and `--use-fake-device-for-m
   - A `413` on upload (answered by `page.route`) shows "voice note not saved".
   - Bin needs two taps, then the mark is gone after a reload too.
   - Close and Escape close it.
+  - Close is in the header, at the top right across from the heading, with a tap target of at least 44 × 44 pixels, no fill or border, and the name "gmark: close menu". The action row holds record and bin, not close. Close is greyed out and ignores taps while recording, uploading, and deleting.
+  - The heading and labels use the monospace stack, summaries do not; the panel has a 1-pixel border and at least 16 pixels of padding.
+  - A mark with no voice notes and no previews shows only "No voice notes or previews".
+  - Voice notes and previews recorded and proposed in turn (with file times and `created_at` set by the test) appear as voice 1, preview 1, voice 2, preview 2, preview 3, where voice 2 and preview 2 share a second. Play works on each note in that list.
+  - When a reply (rewritten with `page.route`) has a voice note without `created_at`, the list falls back to voice notes first, then previews, by number, with no page error.
+  - On the strict-CSP page, the menu keeps its look and the header's close button closes it, with no CSP violation.
 - **Playing voice notes**. The test page wraps `AudioContext` and `AudioBufferSourceNode` only to count contexts and started, stopped, and ended notes; the real APIs still run, except in tests that only need the button, where notes are decoded but not really started.
   - Play fetches the note with the token header (none without a required token), the button switches to stop and back, closing the menu stops the note, and the page keeps one `AudioContext`. No media element is added to the page.
   - On a page sent with Gitomat's policy, `Content-Security-Policy: default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; script-src <gmark origin>; connect-src <gmark origin>`, a note plays and the button shows stop; stop returns it to play, and so does a note that ends by itself. A `securitypolicyviolation` listener added with `page.addInitScript` records no violation.
