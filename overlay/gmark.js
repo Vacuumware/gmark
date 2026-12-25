@@ -17,7 +17,6 @@
   var BASE = new URL(script.src).origin;
 
   var TOKEN_KEY = "gmark.token";
-  var HIDDEN_KEY = "gmark-marks-hidden"; // sessionStorage, so the choice stays with the tab
   var FRAGMENT = "#gmark=";
   var TOKEN_HEADER = "X-Gmark-Token";
   var DRAG_MIN = 10; // CSS pixels
@@ -68,7 +67,6 @@
     "* { box-sizing: border-box; }",
     ".gmark-root { font: 13px/1.3 " + SANS + "; color: #fff; }",
     ".gmark-marks { position: fixed; inset: 0; overflow: hidden; pointer-events: none; }",
-    ".gmark-marks.gmark-hidden { display: none; }",
     ".gmark-mark { position: absolute; border: 2px solid #e5484d; border-radius: 2px; pointer-events: none; }",
     // The transparent padding makes a tap area of at least 32 x 32 pixels
     // around the visible badge.
@@ -123,16 +121,6 @@
     "  animation: gmark-spin 0.8s linear infinite; }",
     "@keyframes gmark-spin { to { transform: rotate(360deg); } }",
     ".gmark-down .gmark-button { display: none; }",
-    // The eye sits 8 pixels left of the corner button, as tall but quieter,
-    // and only in idle, so it is hidden whenever the corner button is hidden
-    // or changed.
-    ".gmark-eye { position: fixed; right: 68px; bottom: calc(16px + env(safe-area-inset-bottom, 0px));",
-    "  display: none; width: 36px; height: 44px; margin: 0; padding: 0; border: 1px solid rgba(0, 0, 0, 0.15);",
-    "  border-radius: 18px; background: rgba(255, 255, 255, 0.85); color: #6b6b6b; cursor: pointer;",
-    "  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15); pointer-events: auto; touch-action: manipulation;",
-    "  -webkit-tap-highlight-color: transparent; }",
-    ".gmark-idle .gmark-eye { display: block; }",
-    ".gmark-eye .gmark-icon { width: 20px; height: 20px; }",
     ".gmark-msg { position: fixed; display: none; max-width: 220px; padding: 8px 12px; border: 1px solid #3a3a3a;",
     "  border-radius: 8px; background: #161616; color: #f5f5f5; line-height: 1.4;",
     "  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4); pointer-events: none; }",
@@ -193,10 +181,6 @@
     "touchstart", "touchmove", "touchend", "touchcancel"
   ];
 
-  // An outline eye on a 24 x 24 grid, and the stroke that crosses it out.
-  var EYE = "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0";
-  var EYE_SLASH = "M4 4l16 16";
-
   var IDENT = /^(?:--|-?[A-Za-z_\u0080-\uFFFF])[\w\u0080-\uFFFF-]*$/;
 
   // The corner button's text and label in each state.
@@ -217,9 +201,6 @@
   var gesture = null;
   var draft = null; // {mark, box, pos, voices}: the unsaved mark, placed like a saved one, and its recordings
   var drawn = []; // {mark, box, pos}
-  // Whether the saved marks' outlines and badges are hidden. Previews and
-  // drafts are not affected.
-  var marksHidden = storedHidden();
   // The open menu: its mark's ID, where the panel sits ("top" or "bottom"),
   // whether the bin waits for its second tap, and whether an upload is in
   // flight.
@@ -358,17 +339,14 @@
     var cancel = control("gmark-cancel", "\u00d7", "gmark: cancel mark");
     var record = control("gmark-record", "", "gmark: record a voice note");
     var button = control("gmark-button", "", "");
-    var eye = document.createElement("button");
-    eye.type = "button";
-    eye.className = "gmark-eye";
     var panel = div("gmark-panel");
     var msg = div("gmark-msg");
-    root.append(marks, draftBox, layer, drag, cancel, record, eye, button, panel, msg);
+    root.append(marks, draftBox, layer, drag, cancel, record, button, panel, msg);
     shadow.appendChild(root);
 
     STOPPED_EVENTS.forEach(function (type) {
       layer.addEventListener(type, stop, { passive: false });
-      [cancel, record, eye, button, panel].forEach(function (el) {
+      [cancel, record, button, panel].forEach(function (el) {
         el.addEventListener(type, stop, { passive: true });
       });
     });
@@ -381,13 +359,11 @@
     button.addEventListener("click", onButton);
     cancel.addEventListener("click", onCancelDraft);
     record.addEventListener("click", onRecord);
-    eye.addEventListener("click", onEye);
 
     ui = {
       host: host, root: root, marks: marks, draftBox: draftBox, layer: layer, drag: drag,
-      button: button, record: record, eye: eye, panel: panel, msg: msg
+      button: button, record: record, panel: panel, msg: msg
     };
-    showHidden();
     document.documentElement.appendChild(host);
     window.addEventListener("scroll", placeMarks, { capture: true, passive: true });
     window.addEventListener("resize", placeMarks);
@@ -1143,39 +1119,6 @@
   // otherwise redraw the mark as it was before the change.
   function ignorePendingLoads() {
     loadSeq++;
-  }
-
-  // --- hiding the marks ---
-
-  // Without sessionStorage the choice lasts until the page is unloaded.
-  function storedHidden() {
-    try {
-      return sessionStorage.getItem(HIDDEN_KEY) === "1";
-    } catch (e) {
-      return false;
-    }
-  }
-
-  function onEye() {
-    if (state !== "idle") return;
-    marksHidden = !marksHidden;
-    try {
-      sessionStorage.setItem(HIDDEN_KEY, marksHidden ? "1" : "0");
-    } catch (e) {
-      // Storage blocked: the choice still holds on this page.
-    }
-    showHidden();
-  }
-
-  // showHidden hides or shows every saved mark's outline and badge at once.
-  // New marks are drawn into the same container, so they follow. Its eye
-  // shows what is on screen now: open while marks show, struck through
-  // while they are hidden.
-  function showHidden() {
-    ui.marks.classList.toggle("gmark-hidden", marksHidden);
-    ui.eye.replaceChildren(icon(EYE + (marksHidden ? EYE_SLASH : "")));
-    setLabel(ui.eye, marksHidden ? "gmark: show marks" : "gmark: hide marks");
-    ui.eye.setAttribute("aria-pressed", String(marksHidden));
   }
 
   // --- numbered marks ---

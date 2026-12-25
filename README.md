@@ -125,10 +125,6 @@ The rest of a mark lets taps through to the page. Only its badge opens the menu.
 
 While the page is visible, the overlay checks for changes every 2 seconds, so marks and previews added from another device or by the agent show up without a reload.
 
-### Hiding the marks
-
-The small eye button just left of the corner button hides every mark's red outline and number badge, so you can see what is under them. Agent previews stay on. Tap it again to show the marks. The choice is kept for the tab, through reloads, and does not affect other tabs. The eye shows only when nothing is being marked and no menu is open.
-
 ## Previews
 
 An agent can show a proposed visual change on the page with the MCP tool `propose_preview`, without changing any code. A preview has a one-line summary and some `css`, a `script`, or both. The overlay applies new previews within a few seconds and reapplies all of them on every page load, in the order the agent proposed them, across all marks. Later previews win.
