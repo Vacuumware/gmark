@@ -119,9 +119,10 @@ Tap a saved mark's number badge to open its menu. It shows:
 - at the top, the mark's ID and **close** (×) at the right; Escape or a tap outside the menu also closes it, and that tap still reaches the page
 - one list of its voice notes, each with a play button and its size, such as "Voice note 1 (48 KB)", and the agent's previews, each with an eye button, by number and summary, oldest first. While a note downloads, its row says "loading…"; tap the button again to stop.
 - **eye**: switch one preview off or on in this tab (see [Previews](#previews))
-- **dotted square**: hide the red outlines and number badges of all marks, so you can see the page under them; tap again to show them. Closing the menu always shows them again.
 - **record**: add another voice note; it is uploaded when you stop
 - **bin**: tap once, then tap "Delete M-7?" again to delete the mark with its voice notes and previews
+
+While the menu is open, the red outlines and number badges of all marks are hidden, so you can see the page under them. They come back as soon as the menu closes, however it closes.
 
 The rest of a mark lets taps through to the page. Only its badge opens the menu.
 

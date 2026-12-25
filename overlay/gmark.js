@@ -178,9 +178,6 @@
     ".gmark-mrecord::before { content: ''; display: block; width: 16px; height: 16px; margin: auto;",
     "  border-radius: 50%; background: #e5484d; }",
     ".gmark-menu-recording .gmark-mrecord::before { border-radius: 2px; }",
-    ".gmark-outlines { display: inline-flex; align-items: center; justify-content: center; }",
-    ".gmark-outlines .gmark-icon { flex: none; margin: 0; stroke-width: 2.5; }",
-    ".gmark-outlines[aria-pressed='true'] { border-color: #2f6fed; background: #eef4ff; color: #2f6fed; }",
     ".gmark-marks.gmark-hidden { display: none; }",
     ".gmark-bin.gmark-sure { width: auto; padding: 0 12px; border-color: #e5484d; background: #e5484d; color: #fff;",
     "  font-size: 14px; }",
@@ -1580,14 +1577,17 @@
     if (state !== "idle") return;
     var r = d.badge.getBoundingClientRect();
     var place = r.top + r.height / 2 < window.innerHeight / 2 ? "bottom" : "top";
-    menu = { id: d.mark.id, place: place, sure: false, sending: false, outlinesOff: false };
+    menu = { id: d.mark.id, place: place, sure: false, sending: false };
     setState("menu");
+    // The marks' outlines and badges are hidden while the menu is open, so
+    // the page under them, previews included, can be seen.
+    ui.marks.classList.add("gmark-hidden");
     renderMenu();
   }
 
   // closeMenu runs when the state leaves the menu states, however the menu
   // closes. Uploads and deletes still in flight are ignored from then on,
-  // and mark outlines hidden from the menu are always shown again.
+  // and the marks' outlines and badges are shown again.
   function closeMenu() {
     if (!menu) return;
     stopPlaying();
@@ -1597,15 +1597,6 @@
     if (!ui) return;
     ui.panel.textContent = "";
     ui.marks.classList.remove("gmark-hidden");
-  }
-
-  // onOutlines hides or shows the red outlines and badges of all marks, so
-  // the page under them can be seen. It lasts only while the menu is open.
-  function onOutlines() {
-    if (!menu || state === "deleting") return;
-    menu.outlinesOff = !menu.outlinesOff;
-    ui.marks.classList.toggle("gmark-hidden", menu.outlinesOff);
-    updateMenuButtons();
   }
 
   // renderMenu rebuilds the panel from the mark as last received. All
@@ -1650,11 +1641,9 @@
     }
 
     var actions = div("gmark-actions");
-    ui.outlines = tool("gmark-outlines", "", onOutlines);
-    ui.outlines.appendChild(dottedSquareIcon());
     ui.menuRecord = tool("gmark-mrecord", "", onMenuRecord);
     ui.bin = tool("gmark-bin", "", onBin);
-    actions.append(ui.outlines, ui.menuRecord, ui.bin);
+    actions.append(ui.menuRecord, ui.bin);
     p.appendChild(actions);
     updateMenuButtons();
   }
@@ -1757,12 +1746,6 @@
     return icon(shut ? eye + "M3 3l18 18" : eye);
   }
 
-  // dottedSquareIcon draws a square of dots, like a mark's outline: zero
-  // length dashes with round caps, one at each corner and three between.
-  function dottedSquareIcon() {
-    return svgIcon("gmark-icon", "rect", { x: 4, y: 4, width: 16, height: 16, "stroke-dasharray": "0 4" });
-  }
-
   // icon draws an outline icon from one SVG path on a 24 x 24 grid.
   function icon(d) {
     return svgIcon("gmark-icon", "path", { d: d });
@@ -1814,8 +1797,6 @@
     if (menu.sure) ui.bin.textContent = "Delete " + menu.id + "?";
     else if (!ui.bin.querySelector("svg")) ui.bin.replaceChildren(binIcon());
     setLabel(ui.bin, "gmark: delete " + menu.id);
-    ui.outlines.setAttribute("aria-pressed", String(menu.outlinesOff));
-    setLabel(ui.outlines, menu.outlinesOff ? "gmark: show mark outlines" : "gmark: hide mark outlines");
     // aria-pressed is "true" while the preview is switched off, as the
     // button's job is to hide it.
     ui.eyes.forEach(function (e) {

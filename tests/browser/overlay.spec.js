@@ -1617,7 +1617,7 @@ test.describe("saved-mark menu", () => {
     expect(await page.evaluate(() => window.pageEvents)).toEqual(["keydown:Escape"]);
   });
 
-  test("close sits at the top right of the header, and the bottom row holds the outline toggle, record, and bin", async ({ page, gm }) => {
+  test("close sits at the top right of the header, and the bottom row holds just record and bin", async ({ page, gm }) => {
     await savedMark(page, gm);
     await openMenu(page);
     const head = panel(page).locator(".gmark-head");
@@ -1628,7 +1628,8 @@ test.describe("saved-mark menu", () => {
     const actions = await panel(page)
       .locator(".gmark-actions > *")
       .evaluateAll((els) => els.map((e) => e.className));
-    expect(actions).toEqual(["gmark-tool gmark-outlines", "gmark-tool gmark-mrecord", "gmark-tool gmark-bin"]);
+    expect(actions).toEqual(["gmark-tool gmark-mrecord", "gmark-tool gmark-bin"]);
+    await expect(page.locator(".gmark-outlines")).toHaveCount(0);
 
     // The close button's tap area is in the panel's top-right corner, across
     // from the heading, and above the list and the action row.
@@ -2948,8 +2949,8 @@ test.describe("agent previews", () => {
 // --- switching previews and outlines from the menu (0002 spec §6.6, §6.8) ---
 
 const eyes = (page) => page.locator(".gmark-eye");
-const outlinesButton = (page) => page.locator(".gmark-outlines");
 const outlines = (page) => page.locator(".gmark-mark");
+const marksLayer = (page) => page.locator(".gmark-marks");
 const previewsOff = (page) => page.evaluate(() => JSON.parse(sessionStorage.getItem("gmark.previewsOff") || "{}"));
 const NO_SESSION_STORAGE = "script previews can be switched only when this tab can store data";
 
@@ -3163,11 +3164,9 @@ test.describe("switching previews and outlines", () => {
     await expect(eyes(page).nth(0)).toHaveAttribute("aria-pressed", "false");
     expectCentred(await iconFit(eyes(page).nth(1)));
 
-    // The outline toggle works under the strict policy too.
-    await outlinesButton(page).click();
+    // The open menu hides the outlines under the strict policy too.
     await expect(outlines(page)).toBeHidden();
-    await outlinesButton(page).click();
-    await expect(outlines(page)).toBeVisible();
+    await expect(badges(page)).toBeHidden();
     expect(await page.evaluate(() => window.gmViolations)).toEqual([]);
 
     // On again: the page reloads and the script runs once.
@@ -3210,59 +3209,70 @@ test.describe("switching previews and outlines", () => {
     expect(await page.evaluate(() => window.sameLoad)).toBe(true);
   });
 
-  test("the dotted-square button hides mark outlines and badges only while the menu is open", async ({ page, gm }) => {
+  test("an open menu hides every mark outline and badge, and closing it shows them again", async ({ page, gm }) => {
     await twoMarks(page, gm);
+    const expectShown = async (n) => {
+      await expect(outlines(page)).toHaveCount(n);
+      await expect(badges(page)).toHaveCount(n);
+      for (let i = 0; i < n; i++) {
+        await expect(outlines(page).nth(i)).toBeVisible();
+        await expect(badges(page).nth(i)).toBeVisible();
+      }
+    };
+    const expectHidden = async () => {
+      for (const n of [0, 1]) {
+        await expect(outlines(page).nth(n)).toBeHidden();
+        await expect(badges(page).nth(n)).toBeHidden();
+      }
+    };
+    await expectShown(2);
+
+    // There is no button for it: the action row holds just record and bin.
     await openMenu(page);
-    const toggle = outlinesButton(page);
-    await expect(toggle).toHaveAccessibleName("gmark: hide mark outlines");
-    await expect(toggle).toHaveAttribute("aria-pressed", "false");
-    const fit = await iconFit(toggle);
-    expect(fit).toMatchObject({ width: 44, height: 44, text: "", hidden: "true", shape: "rect" });
-    expect(parseFloat(fit.radius)).toBeGreaterThanOrEqual(22);
-    expectCentred(fit);
-    expect(await toggle.evaluate((el) => el.querySelector("rect").getAttribute("stroke-dasharray"))).toBe("0 4");
-
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-pressed", "true");
-    await expect(toggle).toHaveAccessibleName("gmark: show mark outlines");
-    for (const n of [0, 1]) {
-      await expect(outlines(page).nth(n)).toBeHidden();
-      await expect(badges(page).nth(n)).toBeHidden();
-    }
+    await expectHidden();
+    await expect(page.locator(".gmark-outlines")).toHaveCount(0);
+    expect(await panel(page).locator(".gmark-actions > *").evaluateAll((els) => els.map((e) => e.className))).toEqual([
+      "gmark-tool gmark-mrecord",
+      "gmark-tool gmark-bin"
+    ]);
+    // Taps inside the menu leave them hidden.
+    await panel(page).locator(".gmark-title").click();
+    await expectHidden();
     expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-pressed", "false");
-    for (const n of [0, 1]) {
-      await expect(outlines(page).nth(n)).toBeVisible();
-      await expect(badges(page).nth(n)).toBeVisible();
-    }
 
-    // Closing the menu, however it closes, always shows them again.
-    await page.keyboard.press("Escape");
-    await waitIdle(page);
+    // However the menu closes, they come back.
     const closers = [
-      () => closeButton(page).click(),
       () => page.keyboard.press("Escape"),
+      () => closeButton(page).click(),
       async () => page.mouse.click(...Object.values(await center(page, "#target")))
     ];
     for (const close of closers) {
-      await openMenu(page);
-      await toggle.click();
-      await expect(outlines(page).first()).toBeHidden();
       await close();
       await waitIdle(page);
-      await expect(outlines(page)).toHaveCount(2);
-      await expect(outlines(page).nth(0)).toBeVisible();
-      await expect(badges(page)).toHaveText(["1", "2"]);
-      await expect(badges(page).nth(1)).toBeVisible();
+      await expectShown(2);
+      await openMenu(page, false, 1);
+      await expectHidden();
     }
-    await openMenu(page);
-    await expect(toggle).toHaveAttribute("aria-pressed", "false");
-    await toggle.click();
+
+    // Its mark deleted through MCP: the other mark shows again.
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    await openMenu(page, false, 0);
+    await expectHidden();
     gm.mcp("delete_mark", { id: "M-1" });
     await waitIdle(page);
     await expect(badges(page)).toHaveText(["2"]);
-    await expect(badges(page)).toBeVisible();
+    await expectShown(1);
+
+    // Deleted from its own menu: the layer of marks is shown again, empty.
+    await openMenu(page);
+    await expect(badges(page)).toBeHidden();
+    await expect(marksLayer(page)).toBeHidden();
+    await bin(page).click();
+    await bin(page).click();
+    await waitIdle(page);
+    await expect(badges(page)).toHaveCount(0);
+    await expect(marksLayer(page)).toBeVisible();
 
     // The corner stays a lone "+".
     await expect(button(page)).toHaveText("+");
@@ -3273,22 +3283,28 @@ test.describe("switching previews and outlines", () => {
   test.describe("touch", () => {
     test.use(MOBILE);
 
-    test("taps on the eye and outline buttons do not reach the page", async ({ page, gm }) => {
+    test("taps on the eye do not reach the page, and outlines hide while the menu is open", async ({ page, gm }) => {
       await savedMark(page, gm, true);
       propose(gm, "M-1", "green", { css: "#target { background: green; }" });
       await expect.poll(() => targetBackground(page), { timeout: 3000 }).toBe(GREEN);
       await openMenu(page, true);
+      await expect(outlines(page)).toBeHidden();
+      await expect(badges(page)).toBeHidden();
       await eyes(page).tap();
       await expect(eyes(page)).toHaveAttribute("aria-pressed", "true");
       expect(await targetBackground(page)).not.toBe(GREEN);
       await eyes(page).tap();
       await expect.poll(() => targetBackground(page)).toBe(GREEN);
-      await outlinesButton(page).tap();
       await expect(outlines(page)).toBeHidden();
-      await outlinesButton(page).tap();
-      await expect(outlines(page)).toBeVisible();
       expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
       expect(await overlayState(page)).toBe("menu");
+
+      // A tap outside the menu closes it and shows the outline again.
+      const c = await center(page, "#target");
+      await page.touchscreen.tap(c.x, c.y);
+      await waitIdle(page);
+      await expect(outlines(page)).toBeVisible();
+      await expect(badges(page)).toBeVisible();
     });
   });
 });
