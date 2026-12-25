@@ -3216,3 +3216,221 @@ test.describe("box drag and tap regressions", () => {
     });
   });
 });
+
+// --- hiding the marks (0002 spec §6.11) ---
+
+const eye = (page) => page.locator(".gmark-eye");
+
+// marksShown returns, for each saved mark's outline and then its badge,
+// whether it is drawn on screen.
+function marksShown(page) {
+  return page
+    .locator(".gmark-mark")
+    .evaluateAll((els) => els.flatMap((el) => [el.checkVisibility(), el.querySelector(".gmark-badge").checkVisibility()]));
+}
+
+async function tapOrClick(locator, tap) {
+  if (tap) await locator.tap();
+  else await locator.click();
+}
+
+// expectEye checks the eye's accessible name and pressed state.
+async function expectEye(page, hidden) {
+  const name = hidden ? "gmark: show marks" : "gmark: hide marks";
+  await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
+  await expect(eye(page)).toHaveAttribute("aria-pressed", String(hidden));
+}
+
+// expectBeside checks that the eye sits 8 pixels left of the corner button,
+// on the same row, as tall but narrower.
+async function expectBeside(page) {
+  const b = await button(page).boundingBox();
+  const e = await eye(page).boundingBox();
+  expect(e.x + e.width + 8).toBe(b.x);
+  expect([e.y, e.height]).toEqual([b.y, b.height]);
+  expect(e.width).toBeLessThan(b.width);
+}
+
+test.describe("hiding the marks", () => {
+  test("the eye sits just left of the corner button in idle, and hides while marking or in a menu", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await expectEye(page, false);
+    await expectBeside(page);
+    expect(await eye(page).locator("svg").count()).toBe(1);
+
+    await arm(page);
+    await expect(eye(page)).toBeHidden();
+    await page.mouse.click(...Object.values(await center(page, ".plain.one")));
+    await waitDraft(page);
+    await expect(eye(page)).toBeHidden();
+    await cancelButton(page).click();
+    await waitIdle(page);
+    await expect(eye(page)).toBeVisible();
+
+    await openMenu(page);
+    await expect(button(page)).toBeHidden();
+    await expect(eye(page)).toBeHidden();
+    await closeButton(page).click();
+    await waitIdle(page);
+    await expect(eye(page)).toBeVisible();
+  });
+
+  test("hiding takes outlines and badges away and lets taps through; showing brings them back without a reload", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await page.evaluate(() => (window.sameLoad = true));
+    const badge = await page.locator(".gmark-badge-label").boundingBox();
+    expect(await marksShown(page)).toEqual([true, true]);
+
+    await eye(page).click();
+    await expectEye(page, true);
+    expect(await marksShown(page)).toEqual([false, false]);
+    // The page never sees taps on the eye.
+    expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
+
+    // Where the badge was, a click now reaches the page.
+    await page.mouse.click(badge.x + badge.width / 2, badge.y + badge.height / 2);
+    expect(await page.evaluate(() => window.targetClicks)).toBe(1);
+    expect(await overlayState(page)).toBe("idle");
+
+    await eye(page).click();
+    await expectEye(page, false);
+    expect(await marksShown(page)).toEqual([true, true]);
+    expect(await page.evaluate(() => window.sameLoad)).toBe(true);
+    await openMenu(page);
+  });
+
+  test("previews stay applied while the marks are hidden, and polls keep them hidden", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    propose(gm, "M-1", "green", { css: "#target { background: green; }" });
+    await expect.poll(() => targetBackground(page)).toBe(GREEN);
+
+    await eye(page).click();
+    await expectEye(page, true);
+    expect(await targetBackground(page)).toBe(GREEN);
+
+    // A preview proposed while hidden still applies, and the polls that
+    // bring it redraw the marks without showing them.
+    propose(gm, "M-1", "red text", { css: "#target { color: red; }" });
+    await expect.poll(() => previewStyles(page)).toEqual(["M-1/1", "M-1/2"]);
+    await page.waitForResponse(isMarksList(gm));
+    expect(await marksShown(page)).toEqual([false, false]);
+    expect(await targetBackground(page)).toBe(GREEN);
+
+    await eye(page).click();
+    expect(await marksShown(page)).toEqual([true, true]);
+    expect(await previewStyles(page)).toEqual(["M-1/1", "M-1/2"]);
+  });
+
+  test("the choice survives a reload in the same tab, and other tabs are not affected", async ({ page, context, gm }) => {
+    await savedMark(page, gm);
+    await eye(page).click();
+    await expectEye(page, true);
+    expect(await page.evaluate(() => sessionStorage.getItem("gmark-marks-hidden"))).toBe("1");
+
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await expect(badges(page)).toHaveCount(1);
+    await expectEye(page, true);
+    expect(await marksShown(page)).toEqual([false, false]);
+
+    // Another tab has its own sessionStorage, and the stored token enables it.
+    const other = await context.newPage();
+    await open(other, gm, "index.html", "");
+    await expect(badges(other)).toHaveCount(1);
+    await expectEye(other, false);
+    expect(await marksShown(other)).toEqual([true, true]);
+
+    await eye(page).click();
+    await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
+    await expect(badges(page)).toHaveCount(1);
+    await expectEye(page, false);
+    expect(await marksShown(page)).toEqual([true, true]);
+  });
+
+  test("without sessionStorage the choice still works on the page", async ({ page, gm }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "sessionStorage", {
+        configurable: true,
+        get() {
+          throw new DOMException("blocked", "SecurityError");
+        }
+      });
+    });
+    await savedMark(page, gm);
+    await eye(page).click();
+    await expectEye(page, true);
+    expect(await marksShown(page)).toEqual([false, false]);
+    await page.waitForResponse(isMarksList(gm));
+    expect(await marksShown(page)).toEqual([false, false]);
+    await eye(page).click();
+    await expectEye(page, false);
+    expect(await marksShown(page)).toEqual([true, true]);
+    expect(errors).toEqual([]);
+  });
+
+  test("marking while hidden keeps them hidden and shows the draft, and the new mark stays hidden", async ({ page, gm }) => {
+    await savedMark(page, gm);
+    await eye(page).click();
+    await expectEye(page, true);
+
+    await arm(page);
+    expect(await marksShown(page)).toEqual([false, false]);
+    await page.mouse.click(...Object.values(await center(page, ".plain.one")));
+    await waitDraft(page);
+    await expect(draftOutline(page)).toBeVisible();
+    await confirm(page);
+    await waitForMarks(gm, 2);
+    await waitIdle(page);
+    await expect(badges(page)).toHaveCount(2);
+    await expectEye(page, true);
+    expect(await marksShown(page)).toEqual([false, false, false, false]);
+
+    await eye(page).click();
+    await expect(badges(page)).toHaveText(["1", "2"]);
+    expect(await marksShown(page)).toEqual([true, true, true, true]);
+  });
+
+  test("with no saved marks the eye still shows and toggles", async ({ page, gm }) => {
+    await open(page, gm);
+    await expectEye(page, false);
+    await eye(page).click();
+    await expectEye(page, true);
+    await eye(page).click();
+    await expectEye(page, false);
+  });
+
+  for (const tap of [false, true]) {
+    test.describe(tap ? "touch" : "mouse", () => {
+      if (tap) test.use(MOBILE);
+
+      test("on a page with Gitomat's strict CSP, the eye hides and shows the marks with no CSP violation", async ({ page, gm }) => {
+        await page.addInitScript(() => {
+          window.gmViolations = [];
+          document.addEventListener("securitypolicyviolation", (e) => {
+            window.gmViolations.push(`${e.effectiveDirective} ${e.blockedURI}`);
+          });
+        });
+        await savedMark(page, gm, tap, "strict.html");
+        await expectBeside(page);
+        // The icon is drawn by the overlay's own styles.
+        expect(await eye(page).locator("svg").evaluate((s) => s.getBoundingClientRect().width)).toBe(20);
+
+        const badge = await page.locator(".gmark-badge-label").boundingBox();
+        await tapOrClick(eye(page), tap);
+        await expectEye(page, true);
+        expect(await marksShown(page)).toEqual([false, false]);
+        // A tap where the badge was does not open a menu.
+        if (tap) await page.touchscreen.tap(badge.x + 4, badge.y + 4);
+        else await page.mouse.click(badge.x + 4, badge.y + 4);
+        expect(await overlayState(page)).toBe("idle");
+
+        await tapOrClick(eye(page), tap);
+        await expectEye(page, false);
+        expect(await marksShown(page)).toEqual([true, true]);
+        await openMenu(page, tap);
+        expect(await page.evaluate(() => window.gmViolations)).toEqual([]);
+      });
+    });
+  }
+});

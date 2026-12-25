@@ -279,6 +279,7 @@ Handling:
  draft ──(tap check)──► saving ──(201)──► idle       new mark drawn
  saving ──(failed)──► draft                          message, recordings kept
  saving ──(not confirmed)──► draft                   message, marks reloaded (§6.4)
+ idle ──(tap the eye)──► idle                        marks hidden or shown (§6.11)
  idle ──(tap a badge)──► menu
  menu ──(tap record)──► menu-recording ──(tap stop)──► menu-uploading ──► menu
  menu-uploading ──(not confirmed)──► menu            message, marks reloaded (§6.6)
@@ -352,6 +353,7 @@ The same cleanup runs on `pagehide`. The recorder and tracks are kept in one pla
 - In idle, each saved mark's number badge takes taps (`pointer-events: auto`). Its tap area is at least 32 × 32 CSS pixels, made with transparent padding around the badge, which keeps its visible size. The rest of the mark still lets taps through.
 - Badge events are stopped like other overlay control events (0001 §7.3), so the page never sees them.
 - Outside idle, badges ignore taps. While armed or in a draft, the capture layer sits above them, so drawing over a badge works.
+- While the marks are hidden (§6.11), badges are not drawn and take no taps, so taps where a badge was reach the page.
 
 ### 6.6 The mark's menu
 
@@ -363,7 +365,7 @@ The same cleanup runs on `pagehide`. The recorder and tracks are kept in one pla
   - The action row: record (red outline, red dot) and bin (a dark outline bin icon, drawn as inline SVG), white circles of 44 × 44 CSS pixels, at the right. The left of the row is kept free for a later per-mark control.
 - **List order**: by `created_at` (§2.4), compared in whole seconds. Within the same second a voice note comes before a preview, and between two of the same kind the lower number comes first. If any voice note or preview has no usable `created_at` (for example from an older server), the list falls back to all voice notes, then all previews, each by number. This order is only for the list; previews are still applied by `order` (§6.8).
 - **Look**: the panel reads as gmark's own developer overlay on top of any site. The heading and short labels ("Voice note 1", preview numbers) use the system monospace stack `ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`; summaries and messages use the system sans-serif. The panel is dark with a 1-pixel border and a deep shadow, has 16 to 20 pixels of padding, a line height of 1.5, rows at least 44 pixels high with a thin line between them, and space around the header and above the action row. It keeps its maximum height (half the viewport less the margins) and scrolls. Only system fonts are used, so nothing is downloaded and a strict page Content-Security-Policy does not affect it.
-- While the menu is open, the corner button is hidden. The page stays usable outside the panel.
+- While the menu is open, the corner button and the eye (§6.11) are hidden. The page stays usable outside the panel.
 - **Play**: plays the note with the Web Audio API, so it works on pages with a strict Content-Security-Policy: no media element or `blob:` URL is used, so the page's `media-src` does not apply, and the download only needs `connect-src`.
   - Inside the tap, before the download, the overlay makes the page's one `AudioContext` (`AudioContext` or `webkitAudioContext`) or reuses it, and resumes it if it is suspended. This keeps the tap's user gesture, so a slow download still plays.
   - It fetches `GET /marks/M-7/voice/<k>` with the token header (10-minute timeout), decodes the reply with `decodeAudioData`, and plays it with an `AudioBufferSourceNode` connected to the context's output. Nothing is added to the page.
@@ -418,6 +420,19 @@ When a mark is deleted from the menu, or disappears from a poll:
 ### 6.10 Isolation
 
 0001 §7.1 still applies to the overlay's own elements. The only page changes are the preview styles, the short-lived `<script>` element that loads a preview script, and whatever preview scripts do (§6.8). All come from the agent's proposals.
+
+### 6.11 Hiding the marks
+
+Saved marks can sit on top of what the owner wants to look at, such as an agent's preview. A small eye button hides and shows them.
+
+- **Place and look**: a `<button>` in the overlay's shadow root, 8 pixels left of the corner button on the same bottom row (the same `safe-area-inset-bottom` handling), and the same height (44 CSS pixels), but narrower and quieter: a light, slightly see-through pill with a thin grey border and a grey outline eye icon drawn as inline SVG. Shown with a line through it while the marks are hidden.
+- **When it shows**: only in idle. It is hidden in every other state, including armed, draft, recording, finishing, saving, and the menu states, so it is never shown while the corner button is hidden or changed for selecting or drawing. It shows in idle even when the page has no saved marks.
+- **Tapping it** in idle hides every saved mark's outline and badge at once (the container of the saved marks gets `display: none`), or shows them again, with no reload and no request. Hidden badges take no taps.
+- **What it does not hide**: previews stay applied (§6.8), and the draft outline and drag box are shown as usual while marking. The state is not changed by arming, drafting, saving, opening a menu, or deleting a mark.
+- **Polls and new marks**: a poll that redraws the marks (§6.7) keeps the current state. A mark saved while marks are hidden is drawn hidden.
+- **Accessible name**: "gmark: hide marks" while marks are shown, "gmark: show marks" while they are hidden, also as its `title`. `aria-pressed` is `"true"` while the marks are hidden.
+- **Remembered per tab**: the choice is kept in `sessionStorage` under `gmark-marks-hidden` (`"1"` hidden, `"0"` shown), so it survives a reload in that tab. It is not sent to the server and does not affect other tabs or devices. If `sessionStorage` is unavailable, the choice lasts until the page is unloaded.
+- Its events are stopped like other overlay control events (0001 §7.3), so the page never sees them. It uses only the overlay's constructed style sheet and inline SVG, so it works under a strict Content-Security-Policy such as `default-src 'none'`.
 
 ## 7. Notify
 
@@ -637,6 +652,14 @@ Chromium runs with `--use-fake-ui-for-media-stream` and `--use-fake-device-for-m
   - `/preview/<guid>.js` answers without a token or `Origin` header while `GET /marks` still needs the token, and returns 404 after the mark is deleted.
   - Without constructed style sheets, CSS previews are `<style>` elements at the end of the head, in order, and are removed with their mark.
 - **Polling**: polling stops while the page is hidden, and a mark deleted through MCP disappears without a reload.
+- **Hiding the marks** (§6.11):
+  - In idle, the eye sits 8 pixels left of the corner button, on the same row and as tall, and narrower. It is hidden while armed, on a draft, and while a menu is open.
+  - Tapping it hides every outline and badge, and a click where a badge was reaches the page. The page never sees taps on the eye. Tapping it again shows them, with no reload.
+  - Previews stay applied while hidden, a preview proposed while hidden still applies, and polls keep the marks hidden.
+  - The choice survives a reload in the same tab and is stored in `sessionStorage`; another tab still shows the marks. Without `sessionStorage` it still works on the page, with no page error.
+  - Marking while hidden shows the draft outline, and the new mark is saved hidden.
+  - The accessible name and `aria-pressed` follow the state, also with no saved marks.
+  - On the strict-CSP page, with mouse and with touch, the eye hides and shows the marks, a tap where a badge was opens no menu, and no CSP violation is recorded.
 
 ### 12.3 Manual check
 
