@@ -130,28 +130,41 @@
     "  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4); pointer-events: none; }",
     ".gmark-msg.gmark-show { display: block; }",
     // A light card with a fine border and a soft shadow, so it reads as
-    // gmark's own panel on top of any page.
-    ".gmark-panel { position: fixed; left: 8px; right: 8px; display: none; max-height: calc(50% - 16px);",
-    "  overflow: auto; padding: 20px 22px; border: 1px solid rgba(0, 0, 0, 0.08); border-radius: 16px;",
+    // gmark's own panel on top of any page. The card itself never scrolls:
+    // its header and notice stay put and only the body scrolls.
+    ".gmark-panel { position: fixed; left: 8px; right: 8px; display: none; flex-direction: column;",
+    "  max-height: calc(50% - 16px); overflow: hidden; padding: 20px 22px;",
+    "  border: 1px solid rgba(0, 0, 0, 0.08); border-radius: 16px;",
     "  background: #fff; color: #57606a; font: 14px/1.5 " + SANS + ";",
     "  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18); pointer-events: auto;",
     "  touch-action: manipulation; -webkit-tap-highlight-color: transparent; }",
     ".gmark-at-bottom { bottom: calc(8px + env(safe-area-inset-bottom, 0px)); }",
     ".gmark-at-top { top: calc(8px + env(safe-area-inset-top, 0px)); }",
     ".gmark-menu .gmark-panel, .gmark-menu-recording .gmark-panel, .gmark-menu-uploading .gmark-panel,",
-    ".gmark-deleting .gmark-panel { display: block; }",
+    ".gmark-deleting .gmark-panel { display: flex; }",
     ".gmark-menu .gmark-button, .gmark-menu-recording .gmark-button, .gmark-menu-uploading .gmark-button,",
     ".gmark-deleting .gmark-button { display: none; }",
-    // The negative margins put the close button's 44-pixel tap area in the
-    // panel's top-right corner while the heading keeps the panel's padding.
-    ".gmark-head { display: flex; align-items: center; justify-content: space-between; gap: 12px;",
-    "  margin: -10px -14px 14px 0; padding-bottom: 10px; border-bottom: 1px solid #eef0f2; }",
+    ".gmark-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 12px;",
+    "  padding-bottom: 14px; border-bottom: 1px solid #eef0f2; }",
     ".gmark-title { margin: 0; color: #1f2328; font: 500 16px/1.2 " + MONO + "; letter-spacing: 0.04em; }",
-    ".gmark-close { flex: none; width: 44px; height: 44px; margin: 0; padding: 0; border: 0; border-radius: 8px;",
-    "  background: transparent; color: #57606a; cursor: pointer; }",
-    ".gmark-close .gmark-icon { width: 20px; height: 20px; }",
+    ".gmark-tools { display: flex; flex: none; gap: 8px; align-items: center; }",
+    // Record, bin, and close are matching rings. The ::after widens each
+    // tap area to 40 pixels without overlapping its neighbour's.
+    ".gmark-tool { position: relative; display: inline-flex; flex: none; align-items: center;",
+    "  justify-content: center; width: 32px; height: 32px; margin: 0; padding: 0; border: 1px solid #d0d7de;",
+    "  border-radius: 50%; background: #fff; color: #1f2328; cursor: pointer; }",
+    ".gmark-tool::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; }",
+    ".gmark-tool .gmark-icon { flex: none; width: 18px; height: 18px; margin: 0; }",
+    ".gmark-close { color: #57606a; }",
     ".gmark-menu .gmark-close:hover { color: #1f2328; }",
-    ".gmark-list { margin: 0 0 14px; padding: 0; list-style: none; }",
+    ".gmark-notice { flex: none; margin-top: 12px; color: #57606a; font: 13px/1.5 " + MONO + "; }",
+    ".gmark-notice:empty { display: none; }",
+    ".gmark-confirm { display: block; width: 100%; min-height: 36px; margin: 0; padding: 6px 12px;",
+    "  border: 0; border-radius: 18px; background: #e5484d; color: #fff;",
+    "  font: 600 14px/1.5 " + SANS + "; cursor: pointer; }",
+    ".gmark-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;",
+    "  padding-top: 6px; }",
+    ".gmark-list { margin: 0; padding: 0; list-style: none; }",
     ".gmark-list li { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px 0;",
     "  overflow-wrap: anywhere; }",
     ".gmark-list li + li { border-top: 1px solid #eef0f2; }",
@@ -159,7 +172,7 @@
     ".gmark-num { flex: none; min-width: 32px; text-align: center; }",
     ".gmark-size, .gmark-loading { flex: none; color: #57606a; font: 12px/1.5 " + MONO + "; }",
     ".gmark-loading:empty { display: none; }",
-    ".gmark-empty { margin: 4px 0 18px; }",
+    ".gmark-empty { margin: 8px 0 0; }",
     ".gmark-play, .gmark-eye { display: inline-flex; flex: none; align-items: center; justify-content: center;",
     "  width: 32px; height: 32px; margin: 0; padding: 0; border: 1px solid #d0d7de; border-radius: 50%;",
     "  background: #fff; color: #1f2328; cursor: pointer; }",
@@ -168,19 +181,14 @@
     ".gmark-eye[aria-pressed='true'] { border-style: dashed; background: #f6f8fa; color: #8c959f; }",
     ".gmark-off .gmark-num, .gmark-off .gmark-summary { color: #8c959f; }",
     ".gmark-glyph { display: block; flex: none; width: 16px; height: 16px; fill: currentColor; stroke: none; }",
-    ".gmark-actions { display: flex; gap: 12px; align-items: center; justify-content: flex-end;",
-    "  padding-top: 16px; border-top: 1px solid #eef0f2; }",
-    ".gmark-tool { flex: none; width: 44px; height: 44px; margin: 0; padding: 0; border: 1px solid #d0d7de;",
-    "  border-radius: 22px; background: #fff; color: #1f2328; font: 600 18px/1 " + SANS + "; cursor: pointer; }",
     ".gmark-icon { display: block; width: 22px; height: 22px; margin: auto; fill: none; stroke: currentColor;",
     "  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }",
-    ".gmark-mrecord { border: 2px solid #e5484d; }",
-    ".gmark-mrecord::before { content: ''; display: block; width: 16px; height: 16px; margin: auto;",
-    "  border-radius: 50%; background: #e5484d; }",
-    ".gmark-menu-recording .gmark-mrecord::before { border-radius: 2px; }",
+    ".gmark-mrecord { color: #e5484d; }",
+    ".gmark-menu-uploading .gmark-mrecord .gmark-glyph { display: none; }",
+    ".gmark-menu-uploading .gmark-mrecord::before { content: ''; display: block; box-sizing: border-box;",
+    "  border-radius: 50%; }",
     ".gmark-marks.gmark-hidden { display: none; }",
-    ".gmark-bin.gmark-sure { width: auto; padding: 0 12px; border-color: #e5484d; background: #e5484d; color: #fff;",
-    "  font-size: 14px; }",
+    ".gmark-bin.gmark-sure { border-color: #e5484d; background: #e5484d; color: #fff; }",
     ".gmark-menu-recording .gmark-bin, .gmark-menu-recording .gmark-close, .gmark-menu-recording .gmark-play,",
     ".gmark-menu-recording .gmark-eye, .gmark-menu-uploading .gmark-eye, .gmark-deleting .gmark-eye,",
     ".gmark-menu-uploading .gmark-bin, .gmark-menu-uploading .gmark-close, .gmark-menu-uploading .gmark-play,",
@@ -197,6 +205,13 @@
   ];
 
   var IDENT = /^(?:--|-?[A-Za-z_\u0080-\uFFFF])[\w\u0080-\uFFFF-]*$/;
+
+  // What the menu's notice says while the menu is busy.
+  var NOTICES = {
+    "menu-recording": "recording\u2026",
+    "menu-uploading": "uploading\u2026",
+    deleting: "deleting\u2026"
+  };
 
   // The corner button's text and label in each state.
   var BUTTON = {
@@ -1599,8 +1614,10 @@
     ui.marks.classList.remove("gmark-hidden");
   }
 
-  // renderMenu rebuilds the panel from the mark as last received. All
-  // texts are set with textContent.
+  // renderMenu rebuilds the panel from the mark as last received: a header
+  // with the heading and the record, bin, and close buttons, a notice below
+  // it, and the list in a body that scrolls on its own, so the header and
+  // notice stay in view. All texts are set with textContent.
   function renderMenu() {
     var m = drawnMark(menu.id).mark;
     var p = ui.panel;
@@ -1611,15 +1628,23 @@
     var title = document.createElement("h2");
     title.className = "gmark-title";
     title.textContent = m.id;
-    var close = document.createElement("button");
-    close.type = "button";
-    close.className = "gmark-close";
+    var tools = div("gmark-tools");
+    ui.menuRecord = tool("gmark-mrecord", onMenuRecord);
+    ui.bin = tool("gmark-bin", onBin);
+    var close = tool("gmark-close", onCloseMenu);
     close.appendChild(icon("M6 6l12 12M18 6L6 18"));
-    close.addEventListener("click", onCloseMenu);
     setLabel(close, "gmark: close menu");
-    head.append(title, close);
-    p.appendChild(head);
+    tools.append(ui.menuRecord, ui.bin, close);
+    head.append(title, tools);
 
+    ui.notice = div("gmark-notice");
+    ui.confirm = document.createElement("button");
+    ui.confirm.type = "button";
+    ui.confirm.className = "gmark-confirm";
+    ui.confirm.textContent = "Delete " + m.id + "?";
+    ui.confirm.addEventListener("click", onBin);
+
+    ui.menuBody = div("gmark-body");
     ui.plays = [];
     ui.eyes = [];
     var items = timeline(m);
@@ -1627,7 +1652,7 @@
       var none = document.createElement("p");
       none.className = "gmark-empty";
       none.textContent = "No voice notes or previews";
-      p.appendChild(none);
+      ui.menuBody.appendChild(none);
     } else {
       var ul = document.createElement("ul");
       ul.className = "gmark-list";
@@ -1637,14 +1662,10 @@
         else previewRow(li, m.id, entry.item);
         ul.appendChild(li);
       });
-      p.appendChild(ul);
+      ui.menuBody.appendChild(ul);
     }
 
-    var actions = div("gmark-actions");
-    ui.menuRecord = tool("gmark-mrecord", "", onMenuRecord);
-    ui.bin = tool("gmark-bin", "", onBin);
-    actions.append(ui.menuRecord, ui.bin);
-    p.appendChild(actions);
+    p.append(head, ui.notice, ui.menuBody);
     updateMenuButtons();
   }
 
@@ -1721,11 +1742,10 @@
     return isNaN(ms) ? null : Math.floor(ms / 1000);
   }
 
-  function tool(className, text, onClick) {
+  function tool(className, onClick) {
     var el = document.createElement("button");
     el.type = "button";
     el.className = "gmark-tool " + className;
-    el.textContent = text;
     el.addEventListener("click", onClick);
     return el;
   }
@@ -1755,6 +1775,10 @@
   // grid's centre, which is where the eye puts a triangle's middle.
   function playGlyph() {
     return glyph("polygon", { points: "7,3 22,12 7,21" });
+  }
+
+  function recordGlyph() {
+    return glyph("circle", { cx: 12, cy: 12, r: 8 });
   }
 
   function stopGlyph() {
@@ -1792,11 +1816,24 @@
 
   function updateMenuButtons() {
     if (!ui.bin || !ui.panel.contains(ui.bin)) return;
-    setLabel(ui.menuRecord, state === "menu-recording" ? "gmark: stop recording" : "gmark: record a voice note");
+    var recording = state === "menu-recording";
+    setLabel(ui.menuRecord, recording ? "gmark: stop recording" : "gmark: record a voice note");
+    if (ui.menuRecord.getAttribute("data-state") !== String(recording)) {
+      ui.menuRecord.setAttribute("data-state", String(recording));
+      ui.menuRecord.replaceChildren(recording ? stopGlyph() : recordGlyph());
+    }
     ui.bin.classList.toggle("gmark-sure", menu.sure);
-    if (menu.sure) ui.bin.textContent = "Delete " + menu.id + "?";
-    else if (!ui.bin.querySelector("svg")) ui.bin.replaceChildren(binIcon());
+    if (!ui.bin.firstChild) ui.bin.appendChild(binIcon());
     setLabel(ui.bin, "gmark: delete " + menu.id);
+    // The notice below the header shows the delete question, or what the
+    // menu is busy with. It is only changed when it differs, so a tap on
+    // the question is never cut short by a redraw.
+    var notice = menu.sure ? "sure" : NOTICES[state] || "";
+    if (ui.notice.getAttribute("data-shows") !== notice) {
+      ui.notice.setAttribute("data-shows", notice);
+      if (notice === "sure") ui.notice.replaceChildren(ui.confirm);
+      else ui.notice.textContent = notice;
+    }
     // aria-pressed is "true" while the preview is switched off, as the
     // button's job is to hide it.
     ui.eyes.forEach(function (e) {
@@ -1867,8 +1904,9 @@
     );
   }
 
-  // The bin needs a second tap. Any other tap, in the menu or on the page,
-  // takes the first one back.
+  // The bin needs a second tap, on the bin or on the "Delete M-7?" question
+  // below the header. Any other tap, in the menu or on the page, takes the
+  // first one back.
   function onBin() {
     if (state !== "menu") return;
     if (!menu.sure) {
@@ -1883,7 +1921,8 @@
   }
 
   function onAnyDown(e) {
-    if (!menu || e.composedPath().indexOf(ui.bin) !== -1) return;
+    var path = e.composedPath();
+    if (!menu || path.indexOf(ui.bin) !== -1 || path.indexOf(ui.confirm) !== -1) return;
     menu.sure = false;
     window.removeEventListener("pointerdown", onAnyDown, true);
     updateMenuButtons();
@@ -2054,18 +2093,23 @@
   // --- messages ---
 
   // showMessage shows text for ms milliseconds near the viewport point x, y,
-  // or above the corner button when no point is given. A menu at the bottom
-  // moves it to the top, so the panel does not hide it.
+  // or above the corner button when no point is given. With the menu open,
+  // it sits just below the menu's header and notice, over the top of the
+  // list, so it is seen however far the list is scrolled.
   function showMessage(text, ms, x, y) {
     var m = ui.msg;
     var s = m.style;
     m.textContent = text;
-    if (x === undefined) {
-      var atTop = !!menu && menu.place === "bottom";
+    if (x === undefined && menu && ui.panel.contains(ui.menuBody)) {
+      s.left = "auto";
+      s.right = "30px";
+      s.top = Math.round(ui.menuBody.getBoundingClientRect().top + 8) + "px";
+      s.bottom = "auto";
+    } else if (x === undefined) {
       s.left = "auto";
       s.right = "16px";
-      s.top = atTop ? "16px" : "auto";
-      s.bottom = atTop ? "auto" : "72px";
+      s.top = "auto";
+      s.bottom = "72px";
     } else {
       s.right = "auto";
       s.bottom = "auto";

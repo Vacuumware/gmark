@@ -1310,6 +1310,8 @@ const panel = (page) => page.locator(".gmark-panel");
 const menuRecord = (page) => page.locator(".gmark-mrecord");
 const bin = (page) => page.locator(".gmark-bin");
 const closeButton = (page) => page.locator(".gmark-close");
+const confirmRow = (page) => page.locator(".gmark-notice .gmark-confirm");
+const notice = (page) => page.locator(".gmark-notice");
 const plays = (page) => page.locator(".gmark-play");
 const loadingLabel = (page) => page.locator(".gmark-list .gmark-loading");
 const empty = (page) => page.locator(".gmark-panel .gmark-empty");
@@ -1617,33 +1619,56 @@ test.describe("saved-mark menu", () => {
     expect(await page.evaluate(() => window.pageEvents)).toEqual(["keydown:Escape"]);
   });
 
-  test("close sits at the top right of the header, and the bottom row holds just record and bin", async ({ page, gm }) => {
+  test("the header holds the heading, then record, bin, and close in matching rings, and there is no bottom row", async ({ page, gm }) => {
     await savedMark(page, gm);
     await openMenu(page);
     const head = panel(page).locator(".gmark-head");
     await expect(head.locator(".gmark-title")).toHaveText("M-1");
-    await expect(head.locator(".gmark-close")).toHaveCount(1);
     await expect(closeButton(page)).toHaveAccessibleName("gmark: close menu");
-    await expect(panel(page).locator(".gmark-actions .gmark-close")).toHaveCount(0);
-    const actions = await panel(page)
-      .locator(".gmark-actions > *")
-      .evaluateAll((els) => els.map((e) => e.className));
-    expect(actions).toEqual(["gmark-tool gmark-mrecord", "gmark-tool gmark-bin"]);
+    await expect(menuRecord(page)).toHaveAccessibleName("gmark: record a voice note");
+    await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
+    const tools = await head.locator(".gmark-tools > *").evaluateAll((els) => els.map((e) => e.className));
+    expect(tools).toEqual(["gmark-tool gmark-mrecord", "gmark-tool gmark-bin", "gmark-tool gmark-close"]);
+    await expect(panel(page).locator(".gmark-actions")).toHaveCount(0);
     await expect(page.locator(".gmark-outlines")).toHaveCount(0);
 
-    // The close button's tap area is in the panel's top-right corner, across
-    // from the heading, and above the list and the action row.
+    // Three 32-pixel rings, evenly spaced, with close in the panel's
+    // top-right corner, all level with the heading on the left.
     const p = await panel(page).boundingBox();
-    const c = await closeButton(page).boundingBox();
-    const t = await panel(page).locator(".gmark-title").boundingBox();
-    const row = await panel(page).locator(".gmark-actions").boundingBox();
-    expect(c.width).toBeGreaterThanOrEqual(44);
-    expect(c.height).toBeGreaterThanOrEqual(44);
-    expect(p.x + p.width - (c.x + c.width)).toBeLessThanOrEqual(12);
-    expect(c.y - p.y).toBeLessThanOrEqual(12);
-    expect(c.x).toBeGreaterThan(t.x + t.width);
-    expect(Math.abs(c.y + c.height / 2 - (t.y + t.height / 2))).toBeLessThanOrEqual(2);
-    expect(row.y).toBeGreaterThan(c.y + c.height);
+    const t = await head.locator(".gmark-title").boundingBox();
+    const boxes = [];
+    for (const b of [menuRecord(page), bin(page), closeButton(page)]) boxes.push(await b.boundingBox());
+    const [r, b, c] = boxes;
+    for (const x of boxes) {
+      expect(x).toMatchObject({ width: 32, height: 32 });
+      expect(Math.abs(x.y + x.height / 2 - (t.y + t.height / 2))).toBeLessThanOrEqual(2);
+    }
+    expect(r.x).toBeGreaterThan(t.x + t.width);
+    expect(b.x - (r.x + r.width)).toBe(8);
+    expect(c.x - (b.x + b.width)).toBe(8);
+    expect(p.x + p.width - (c.x + c.width)).toBeLessThanOrEqual(24);
+    expect(c.y - p.y).toBeLessThanOrEqual(24);
+    const rings = await page.evaluate(() => {
+      const root = document.querySelector("gmark-overlay").shadowRoot;
+      return [".gmark-mrecord", ".gmark-bin", ".gmark-close"].map((sel) => {
+        const el = root.querySelector(sel);
+        const s = getComputedStyle(el);
+        const svg = el.querySelector("svg").getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        return {
+          radius: s.borderTopLeftRadius,
+          border: s.borderTopWidth + " " + s.borderTopStyle + " " + s.borderTopColor,
+          background: s.backgroundColor,
+          dx: Math.abs(svg.x + svg.width / 2 - (box.x + box.width / 2)) <= 0.5,
+          dy: Math.abs(svg.y + svg.height / 2 - (box.y + box.height / 2)) <= 0.5,
+          // The tap at the ring's edge, just outside it, still reaches it.
+          edge: root.elementFromPoint(box.x - 3, box.y + box.height / 2) === el
+        };
+      });
+    });
+    expect(rings).toEqual(
+      Array(3).fill({ radius: "50%", border: "1px solid rgb(208, 215, 222)", background: WHITE, dx: true, dy: true, edge: true })
+    );
 
     // A light card: white surface, dark monospace heading, muted sans-serif
     // body text, generous padding, and a fine edge with a soft shadow.
@@ -1899,7 +1924,7 @@ test.describe("saved-mark menu", () => {
         icon: root.querySelector(".gmark-play svg polygon").getBoundingClientRect().width > 0
       };
     });
-    expect(look).toEqual({ title: MONO, border: "1px", background: WHITE, close: 44, icon: true });
+    expect(look).toEqual({ title: MONO, border: "1px", background: WHITE, close: 32, icon: true });
     await closeButton(page).click();
     await waitIdle(page);
     await expect(panel(page)).toBeHidden();
@@ -2191,25 +2216,32 @@ test.describe("saved-mark menu", () => {
     await expect(panel(page).locator(".gmark-list li")).toHaveText([voiceText(1)]);
 
     await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
-    expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 44, height: 44 });
+    expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 32, height: 32 });
+    await expect(confirmRow(page)).toHaveCount(0);
     await bin(page).click();
-    await expect(bin(page)).toHaveText("Delete M-1?");
+    // The bin turns red and keeps its size; the question shows right below
+    // the header, above the list.
+    await expect(confirmRow(page)).toHaveText("Delete M-1?");
     await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
     expect(await bin(page).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(RED);
-    const sure = await binLook(page);
-    expect(sure.icon).toBe(false);
-    expect(sure.width).toBeGreaterThan(44);
+    expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 32, height: 32 });
+    const head = await panel(page).locator(".gmark-head").boundingBox();
+    const ask = await confirmRow(page).boundingBox();
+    const list = await panel(page).locator(".gmark-list").boundingBox();
+    expect(ask.y).toBeGreaterThanOrEqual(head.y + head.height);
+    expect(list.y).toBeGreaterThanOrEqual(ask.y + ask.height);
+    expect(await confirmRow(page).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(RED);
     // Any other tap takes the first one back.
     await panel(page).locator(".gmark-title").click();
-    await expect(bin(page)).not.toHaveText("Delete M-1?");
-    expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 44, height: 44 });
+    await expect(confirmRow(page)).toHaveCount(0);
+    expect(await bin(page).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(WHITE);
     // A tap on the page closes the menu, which takes it back too.
     await bin(page).click();
     await page.mouse.click(...Object.values(await center(page, "#target")));
     await waitIdle(page);
     expect(gm.marks()).toHaveLength(1);
     await openMenu(page);
-    await expect(bin(page)).not.toHaveText("Delete M-1?");
+    await expect(confirmRow(page)).toHaveCount(0);
 
     const deletes = [];
     page.on("request", (r) => r.method() === "DELETE" && deletes.push(r));
@@ -2225,6 +2257,142 @@ test.describe("saved-mark menu", () => {
     await Promise.all([page.waitForResponse(isMarksList(gm)), page.reload()]);
     await expect(button(page)).toBeVisible();
     await expect(badges(page)).toHaveCount(0);
+  });
+
+  test("sticky header: only the list scrolls, and the header and delete question stay in view, under a strict CSP", async ({ page, gm }) => {
+    await page.addInitScript(() => {
+      window.gmViolations = [];
+      document.addEventListener("securitypolicyviolation", (e) => {
+        window.gmViolations.push(`${e.effectiveDirective} ${e.blockedURI}`);
+      });
+    });
+    await savedMark(page, gm, false, "strict.html");
+    const layout = () =>
+      page.evaluate(() => {
+        const root = document.querySelector("gmark-overlay").shadowRoot;
+        const p = root.querySelector(".gmark-panel");
+        const body = root.querySelector(".gmark-body");
+        const box = (el) => {
+          const r = el.getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height, bottom: r.bottom };
+        };
+        // shown says whether a header control is the topmost element at its
+        // centre, so it is neither scrolled away nor covered.
+        const shown = (el) => {
+          const r = el.getBoundingClientRect();
+          return root.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el.closest("button, h2");
+        };
+        const head = [".gmark-title", ".gmark-mrecord", ".gmark-bin", ".gmark-close"].map((s) => root.querySelector(s));
+        return {
+          panel: box(p),
+          panelStyle: [getComputedStyle(p).display, getComputedStyle(p).flexDirection, getComputedStyle(p).overflow],
+          panelScroll: p.scrollTop,
+          head: box(root.querySelector(".gmark-head")),
+          heads: head.map(box),
+          headShown: head.map(shown),
+          body: box(body),
+          bodyStyle: getComputedStyle(body).overflowY,
+          scroll: { top: body.scrollTop, height: body.scrollHeight, client: body.clientHeight },
+          actions: root.querySelectorAll(".gmark-actions").length
+        };
+      });
+
+    // With nothing to list, the card is compact and nothing scrolls.
+    await openMenu(page);
+    await expect(empty(page)).toHaveText(EMPTY);
+    let l = await layout();
+    expect(l.panelStyle).toEqual(["flex", "column", "hidden"]);
+    expect(l.bodyStyle).toBe("auto");
+    expect(l.actions).toBe(0);
+    expect(l.scroll.height).toBeLessThanOrEqual(l.scroll.client);
+    expect(l.panel.height).toBeLessThan(160);
+    await closeButton(page).click();
+    await waitIdle(page);
+
+    for (let k = 1; k <= 14; k++) propose(gm, "M-1", `Preview number ${k} with a longer summary`, { css: `#p${k} { color: red; }` });
+    await openMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveCount(14);
+    l = await layout();
+    const before = l;
+    expect(l.scroll.height).toBeGreaterThan(l.scroll.client);
+    expect(l.body.y).toBeGreaterThanOrEqual(l.head.bottom);
+    expect(l.panel.height).toBeLessThanOrEqual(page.viewportSize().height / 2 - 16 + 1);
+
+    // Scrolling the list to the end leaves the card and its header where
+    // they were, and the last row comes into view.
+    await panel(page).locator(".gmark-body").evaluate((b) => (b.scrollTop = b.scrollHeight));
+    l = await layout();
+    expect(l.scroll.top).toBeGreaterThan(0);
+    expect(l.panelScroll).toBe(0);
+    expect(l.panel).toEqual(before.panel);
+    expect(l.heads).toEqual(before.heads);
+    expect(l.headShown).toEqual([true, true, true, true]);
+    await expect(panel(page).locator(".gmark-list li").last()).toBeInViewport();
+    await expect(panel(page).locator(".gmark-list li").first()).not.toBeInViewport();
+    // The wheel scrolls the list, not the card.
+    const fresh = await layout();
+    await panel(page).locator(".gmark-body").evaluate((b) => (b.scrollTop = 0));
+    await page.mouse.move(fresh.body.x + 40, fresh.body.y + 40);
+    await page.mouse.wheel(0, 200);
+    await expect.poll(async () => (await layout()).scroll.top).toBeGreaterThan(0);
+    expect((await layout()).heads).toEqual(before.heads);
+
+    // The delete question shows right below the header, without scrolling
+    // the list back, and a tap on it deletes the mark.
+    await panel(page).locator(".gmark-body").evaluate((b) => (b.scrollTop = b.scrollHeight));
+    await bin(page).click();
+    await expect(confirmRow(page)).toHaveText("Delete M-1?");
+    await expect(confirmRow(page)).toBeInViewport();
+    l = await layout();
+    const ask = await confirmRow(page).boundingBox();
+    expect(ask.y).toBeGreaterThanOrEqual(l.head.bottom);
+    expect(l.body.y).toBeGreaterThanOrEqual(ask.y + ask.height);
+    expect(l.scroll.top).toBeGreaterThan(0);
+    expect(l.headShown).toEqual([true, true, true, true]);
+    await confirmRow(page).click();
+    await waitIdle(page);
+    await expect(badges(page)).toHaveCount(0);
+    expect(gm.marks()).toEqual([]);
+    expect(await page.evaluate(() => window.gmViolations)).toEqual([]);
+  });
+
+  test("sticky header: the recording notice and messages show right below the header", async ({ page, gm }) => {
+    await trackMedia(page);
+    await savedMark(page, gm);
+    for (let k = 1; k <= 14; k++) propose(gm, "M-1", `Preview ${k}`, { css: `#p${k} { color: red; }` });
+    await openMenu(page);
+    await expect(panel(page).locator(".gmark-list li")).toHaveCount(14);
+    await panel(page).locator(".gmark-body").evaluate((b) => (b.scrollTop = b.scrollHeight));
+    await expect(notice(page)).toBeHidden();
+
+    await page.route(`${gm.base}/marks/M-1/voice`, (route) =>
+      route.fulfill({ status: 413, contentType: "application/json", body: '{"error":"too large"}' })
+    );
+    await menuRecord(page).click();
+    await expect.poll(() => overlayState(page)).toBe("menu-recording");
+    await expect(notice(page)).toHaveText("recording\u2026");
+    await expect(notice(page)).toBeInViewport();
+    await expect(menuRecord(page)).toHaveAccessibleName("gmark: stop recording");
+    await expect(menuRecord(page).locator("rect")).toHaveCount(1);
+    const head = await panel(page).locator(".gmark-head").boundingBox();
+    const n = await notice(page).boundingBox();
+    const body = await panel(page).locator(".gmark-body").boundingBox();
+    expect(n.y).toBeGreaterThanOrEqual(head.y + head.height);
+    expect(body.y).toBeGreaterThanOrEqual(n.y + n.height);
+
+    await page.waitForTimeout(300);
+    await menuRecord(page).click();
+    await expect(message(page)).toHaveText("voice note not saved");
+    await expect(notice(page)).toBeHidden();
+    await expect(menuRecord(page).locator("circle")).toHaveCount(1);
+    // The message sits over the top of the list, inside the card, just
+    // below the header.
+    const p = await panel(page).boundingBox();
+    const m = await message(page).boundingBox();
+    const b = await panel(page).locator(".gmark-body").boundingBox();
+    expect(m.y).toBeGreaterThanOrEqual(b.y);
+    expect(m.y).toBeLessThanOrEqual(b.y + 16);
+    expect(m.x + m.width).toBeLessThanOrEqual(p.x + p.width);
   });
 
   test.describe("unconfirmed results", () => {
@@ -2274,7 +2442,7 @@ test.describe("saved-mark menu", () => {
       expect(await overlayState(page)).toBe("menu");
       await expect(panel(page).locator(".gmark-title")).toHaveText("M-1");
       await expect(badges(page)).toHaveText(["1"]);
-      await expect(bin(page)).not.toHaveText("Delete M-1?");
+      await expect(confirmRow(page)).toHaveCount(0);
       expect(gm.marks()).toHaveLength(1);
     });
   });
@@ -2303,37 +2471,37 @@ test.describe("saved-mark menu", () => {
       expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
     });
 
-    test("the action buttons are 44 x 44 circles, close is a quiet icon, and icons ignore page styles", async ({ page, gm }) => {
+    test("the header buttons are matching 32-pixel rings with centred icons that ignore page styles", async ({ page, gm }) => {
       await savedMark(page, gm, true);
       await page.addStyleTag({
-        content: "svg, path { display: none !important; stroke: lime !important; fill: red !important; }" +
+        content: "svg, path, circle { display: none !important; stroke: lime !important; fill: red !important; }" +
           " button { padding: 0 30px !important; background: lime !important; }"
       });
       await openMenu(page, true);
       const looks = await page.evaluate(() => {
         const root = document.querySelector("gmark-overlay").shadowRoot;
-        return [".gmark-mrecord", ".gmark-bin"].map((sel) => {
+        return [".gmark-mrecord", ".gmark-bin", ".gmark-close"].map((sel) => {
           const el = root.querySelector(sel);
           const r = el.getBoundingClientRect();
-          return { width: r.width, height: r.height, radius: getComputedStyle(el).borderTopLeftRadius };
+          const s = getComputedStyle(el);
+          const svg = el.querySelector("svg");
+          return {
+            width: r.width,
+            height: r.height,
+            radius: s.borderTopLeftRadius,
+            border: s.borderTopWidth,
+            background: s.backgroundColor,
+            text: el.textContent,
+            icon: getComputedStyle(svg).display
+          };
         });
       });
-      expect(looks).toEqual(Array(2).fill({ width: 44, height: 44, radius: "22px" }));
-
-      const close = await closeButton(page).evaluate((el) => {
-        const s = getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        const svg = el.querySelector("svg");
-        return {
-          width: r.width,
-          height: r.height,
-          background: s.backgroundColor,
-          border: s.borderTopWidth,
-          text: el.textContent,
-          icon: svg ? getComputedStyle(svg).display : null
-        };
-      });
-      expect(close).toEqual({ width: 44, height: 44, background: "rgba(0, 0, 0, 0)", border: "0px", text: "", icon: "block" });
+      expect(looks).toEqual(
+        Array(3).fill({ width: 32, height: 32, radius: "50%", border: "1px", background: WHITE, text: "", icon: "block" })
+      );
+      // Record is a red dot; close keeps its quiet grey x.
+      expect(await menuRecord(page).evaluate((el) => getComputedStyle(el.querySelector("circle")).fill)).toBe(RED);
+      expect(await closeButton(page).evaluate((el) => getComputedStyle(el.querySelector("svg")).stroke)).toBe("rgb(87, 96, 106)");
       await closeButton(page).tap();
       await waitIdle(page);
       await openMenu(page, true);
@@ -2344,13 +2512,14 @@ test.describe("saved-mark menu", () => {
         const r = svg.getBoundingClientRect();
         return { display: s.display, stroke: s.stroke, fill: s.fill, width: r.width, height: r.height, text: el.textContent };
       });
-      expect(icon).toEqual({ display: "block", stroke: "rgb(31, 35, 40)", fill: "none", width: 22, height: 22, text: "" });
+      expect(icon).toEqual({ display: "block", stroke: "rgb(31, 35, 40)", fill: "none", width: 18, height: 18, text: "" });
 
       await bin(page).tap();
-      await expect(bin(page)).toHaveText("Delete M-1?");
+      await expect(confirmRow(page)).toHaveText("Delete M-1?");
       await panel(page).locator(".gmark-title").tap();
+      await expect(confirmRow(page)).toHaveCount(0);
       await expect(bin(page).locator("svg")).toHaveCount(1);
-      expect(await binLook(page)).toMatchObject({ width: 44, height: 44 });
+      expect(await binLook(page)).toMatchObject({ width: 32, height: 32 });
       expect(gm.marks()).toHaveLength(1);
     });
 
@@ -3227,13 +3396,14 @@ test.describe("switching previews and outlines", () => {
     };
     await expectShown(2);
 
-    // There is no button for it: the action row holds just record and bin.
+    // There is no button for it: the header holds just record, bin, and close.
     await openMenu(page);
     await expectHidden();
     await expect(page.locator(".gmark-outlines")).toHaveCount(0);
-    expect(await panel(page).locator(".gmark-actions > *").evaluateAll((els) => els.map((e) => e.className))).toEqual([
+    expect(await panel(page).locator(".gmark-tools > *").evaluateAll((els) => els.map((e) => e.className))).toEqual([
       "gmark-tool gmark-mrecord",
-      "gmark-tool gmark-bin"
+      "gmark-tool gmark-bin",
+      "gmark-tool gmark-close"
     ]);
     // Taps inside the menu leave them hidden.
     await panel(page).locator(".gmark-title").click();
