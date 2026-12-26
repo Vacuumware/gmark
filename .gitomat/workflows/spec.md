@@ -26,3 +26,4 @@ Perform an independent adversarial review of the authored spec against VISION.md
 
 ## review-claude
 Perform an independent adversarial review of the authored spec against VISION.md, AGENTS.md, and the codebase. Fail only on genuine blockers, contradictions, or unnecessary complexity.
+When the spec covers requests, files, auth, secrets, dependencies, or outbound calls, check the design against the owasp-security-check skill.
