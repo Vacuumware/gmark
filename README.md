@@ -116,9 +116,9 @@ If a save fails, the draft stays with its recordings so you can try again. If th
 
 Tap a saved mark's number badge to open its menu. It shows:
 
-- a header that stays at the top: the mark's ID on the left, and three round buttons on the right:
+- a header that stays at the top: the mark's ID on the left, and three large round buttons on the right, sized for a thumb:
   - **record**: add another voice note; it is uploaded when you stop
-  - **bin**: tap once, then tap the bin again, or the red "Delete M-7?" that appears just below the header, to delete the mark with its voice notes and previews
+  - **bin**: the first tap turns the bin into a red "Delete?" button; tap it again to delete the mark with its voice notes and previews. Any other tap, recording, or closing the menu turns it back into the bin.
   - **close** (×); Escape or a tap outside the menu also closes it, and that tap still reaches the page
 - below the header, while busy, "recording…", "uploading…", or "deleting…"
 - one list of its voice notes, each with a play button and its size, such as "Voice note 1 (48 KB)", and the agent's previews, each shown by its summary only, oldest first. Only the list scrolls; the header stays in view. While a note downloads, its row says "loading…"; tap the button again to stop.

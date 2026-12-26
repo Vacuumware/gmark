@@ -1310,7 +1310,6 @@ const panel = (page) => page.locator(".gmark-panel");
 const menuRecord = (page) => page.locator(".gmark-mrecord");
 const bin = (page) => page.locator(".gmark-bin");
 const closeButton = (page) => page.locator(".gmark-close");
-const confirmRow = (page) => page.locator(".gmark-notice .gmark-confirm");
 const notice = (page) => page.locator(".gmark-notice");
 const plays = (page) => page.locator(".gmark-play");
 const loadingLabel = (page) => page.locator(".gmark-list .gmark-loading");
@@ -1353,12 +1352,39 @@ async function savedMark(page, gm, tap = false, file = "index.html") {
   });
 }
 
-// binLook returns whether the bin shows its icon, its text, and its size.
+// binLook returns whether the bin shows its icon, its text, its size, and
+// its look.
 function binLook(page) {
   return bin(page).evaluate((el) => {
     const r = el.getBoundingClientRect();
-    return { icon: !!el.querySelector("svg"), text: el.textContent, width: r.width, height: r.height };
+    const s = getComputedStyle(el);
+    return {
+      icon: !!el.querySelector("svg"),
+      text: el.textContent,
+      width: r.width,
+      height: r.height,
+      radius: s.borderTopLeftRadius,
+      background: s.backgroundColor,
+      color: s.color,
+      weight: s.fontWeight
+    };
   });
+}
+
+const ROUND_BIN = { icon: true, text: "", width: 42, height: 42, radius: "50%", background: WHITE };
+
+// expectDeletePill checks that the bin itself is a red "Delete?" pill as
+// tall as the other header buttons, keeps its accessible name, and that
+// there is no delete bar below the header.
+async function expectDeletePill(page, id = "M-1") {
+  await expect(bin(page)).toHaveText("Delete?");
+  await expect(bin(page)).toHaveAccessibleName("gmark: delete " + id);
+  const look = await binLook(page);
+  expect(look).toMatchObject({ icon: false, text: "Delete?", height: 42, background: RED, color: WHITE, weight: "700" });
+  expect(look.width).toBeGreaterThan(42);
+  expect(parseFloat(look.radius)).toBeGreaterThanOrEqual(21);
+  await expect(page.locator(".gmark-confirm")).toHaveCount(0);
+  await expect(notice(page)).toBeHidden();
 }
 
 async function openMenu(page, tap = false, n = 0) {
@@ -1632,7 +1658,7 @@ test.describe("saved-mark menu", () => {
     await expect(panel(page).locator(".gmark-actions")).toHaveCount(0);
     await expect(page.locator(".gmark-outlines")).toHaveCount(0);
 
-    // Three 32-pixel rings, evenly spaced, with close in the panel's
+    // Three 42-pixel rings, 10 pixels apart, with close in the panel's
     // top-right corner, all level with the heading on the left.
     const p = await panel(page).boundingBox();
     const t = await head.locator(".gmark-title").boundingBox();
@@ -1640,12 +1666,12 @@ test.describe("saved-mark menu", () => {
     for (const b of [menuRecord(page), bin(page), closeButton(page)]) boxes.push(await b.boundingBox());
     const [r, b, c] = boxes;
     for (const x of boxes) {
-      expect(x).toMatchObject({ width: 32, height: 32 });
+      expect(x).toMatchObject({ width: 42, height: 42 });
       expect(Math.abs(x.y + x.height / 2 - (t.y + t.height / 2))).toBeLessThanOrEqual(2);
     }
     expect(r.x).toBeGreaterThan(t.x + t.width);
-    expect(b.x - (r.x + r.width)).toBe(8);
-    expect(c.x - (b.x + b.width)).toBe(8);
+    expect(b.x - (r.x + r.width)).toBe(10);
+    expect(c.x - (b.x + b.width)).toBe(10);
     expect(p.x + p.width - (c.x + c.width)).toBeLessThanOrEqual(24);
     expect(c.y - p.y).toBeLessThanOrEqual(24);
     const rings = await page.evaluate(() => {
@@ -1661,13 +1687,14 @@ test.describe("saved-mark menu", () => {
           background: s.backgroundColor,
           dx: Math.abs(svg.x + svg.width / 2 - (box.x + box.width / 2)) <= 0.5,
           dy: Math.abs(svg.y + svg.height / 2 - (box.y + box.height / 2)) <= 0.5,
-          // The tap at the ring's edge, just outside it, still reaches it.
-          edge: root.elementFromPoint(box.x - 3, box.y + box.height / 2) === el
+          icon: Math.round(svg.width) + "x" + Math.round(svg.height),
+          // A tap just inside the ring's edge reaches it.
+          edge: root.elementFromPoint(box.x + 2, box.y + box.height / 2) === el
         };
       });
     });
     expect(rings).toEqual(
-      Array(3).fill({ radius: "50%", border: "1px solid rgb(208, 215, 222)", background: WHITE, dx: true, dy: true, edge: true })
+      Array(3).fill({ radius: "50%", border: "1px solid rgb(208, 215, 222)", background: WHITE, dx: true, dy: true, icon: "20x20", edge: true })
     );
 
     // A light card: white surface, dark monospace heading, muted sans-serif
@@ -1925,7 +1952,7 @@ test.describe("saved-mark menu", () => {
         icon: root.querySelector(".gmark-play svg polygon").getBoundingClientRect().width > 0
       };
     });
-    expect(look).toEqual({ title: MONO, border: "1px", background: WHITE, close: 32, icon: true });
+    expect(look).toEqual({ title: MONO, border: "1px", background: WHITE, close: 42, icon: true });
     await closeButton(page).click();
     await waitIdle(page);
     await expect(panel(page)).toBeHidden();
@@ -2217,36 +2244,47 @@ test.describe("saved-mark menu", () => {
     await expect(panel(page).locator(".gmark-list li")).toHaveText([voiceText(1)]);
 
     await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
-    expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 32, height: 32 });
-    await expect(confirmRow(page)).toHaveCount(0);
-    await bin(page).click();
-    // The bin turns red and keeps its size; the question shows right below
-    // the header, above the list.
-    await expect(confirmRow(page)).toHaveText("Delete M-1?");
-    await expect(bin(page)).toHaveAccessibleName("gmark: delete M-1");
-    expect(await bin(page).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(RED);
-    expect(await binLook(page)).toMatchObject({ icon: true, text: "", width: 32, height: 32 });
-    const head = await panel(page).locator(".gmark-head").boundingBox();
-    const ask = await confirmRow(page).boundingBox();
+    expect(await binLook(page)).toMatchObject(ROUND_BIN);
+    await expect(page.locator(".gmark-confirm")).toHaveCount(0);
     const list = await panel(page).locator(".gmark-list").boundingBox();
-    expect(ask.y).toBeGreaterThanOrEqual(head.y + head.height);
-    expect(list.y).toBeGreaterThanOrEqual(ask.y + ask.height);
-    expect(await confirmRow(page).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(RED);
+    await bin(page).click();
+    // The bin itself turns into a red "Delete?" pill as tall as the rings;
+    // nothing shows below the header and the list stays where it was.
+    await expectDeletePill(page);
+    expect(await panel(page).locator(".gmark-list").boundingBox()).toEqual(list);
     // Any other tap takes the first one back.
     await panel(page).locator(".gmark-title").click();
-    await expect(confirmRow(page)).toHaveCount(0);
-    expect(await bin(page).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe(WHITE);
-    // A tap on the page closes the menu, which takes it back too.
+    expect(await binLook(page)).toMatchObject(ROUND_BIN);
+    // So does starting a recording, even from the keyboard.
+    await bin(page).click();
+    await expectDeletePill(page);
+    await menuRecord(page).press("Enter");
+    await expect.poll(() => overlayState(page)).toBe("menu-recording");
+    expect(await binLook(page)).toMatchObject(ROUND_BIN);
+    await page.waitForTimeout(300);
+    await menuRecord(page).click();
+    await expect(panel(page).locator(".gmark-list li")).toHaveText([voiceText(1), voiceText(2)]);
+    expect(await binLook(page)).toMatchObject(ROUND_BIN);
+    // Escape closes the menu, which takes it back too.
+    await bin(page).click();
+    await expectDeletePill(page);
+    await page.keyboard.press("Escape");
+    await waitIdle(page);
+    await openMenu(page);
+    expect(await binLook(page)).toMatchObject(ROUND_BIN);
+    // So does a tap on the page, which closes the menu.
     await bin(page).click();
     await page.mouse.click(...Object.values(await center(page, "#target")));
     await waitIdle(page);
     expect(gm.marks()).toHaveLength(1);
     await openMenu(page);
-    await expect(confirmRow(page)).toHaveCount(0);
+    expect(await binLook(page)).toMatchObject(ROUND_BIN);
 
+    // A second tap on the pill deletes the mark.
     const deletes = [];
     page.on("request", (r) => r.method() === "DELETE" && deletes.push(r));
     await bin(page).click();
+    await expectDeletePill(page);
     await bin(page).click();
     await waitIdle(page);
     await expect(badges(page)).toHaveCount(0);
@@ -2260,7 +2298,7 @@ test.describe("saved-mark menu", () => {
     await expect(badges(page)).toHaveCount(0);
   });
 
-  test("sticky header: only the list scrolls, and the header and delete question stay in view, under a strict CSP", async ({ page, gm }) => {
+  test("sticky header: only the list scrolls, and the header and Delete? pill stay in view, under a strict CSP", async ({ page, gm }) => {
     await page.addInitScript(() => {
       window.gmViolations = [];
       document.addEventListener("securitypolicyviolation", (e) => {
@@ -2281,7 +2319,8 @@ test.describe("saved-mark menu", () => {
         // centre, so it is neither scrolled away nor covered.
         const shown = (el) => {
           const r = el.getBoundingClientRect();
-          return root.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el.closest("button, h2");
+          const hit = root.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+          return !!hit && hit.closest("button, h2") === el.closest("button, h2");
         };
         const head = [".gmark-title", ".gmark-mrecord", ".gmark-bin", ".gmark-close"].map((s) => root.querySelector(s));
         return {
@@ -2338,19 +2377,19 @@ test.describe("saved-mark menu", () => {
     await expect.poll(async () => (await layout()).scroll.top).toBeGreaterThan(0);
     expect((await layout()).heads).toEqual(before.heads);
 
-    // The delete question shows right below the header, without scrolling
-    // the list back, and a tap on it deletes the mark.
+    // The bin turns into the Delete? pill in the header, without scrolling
+    // the list back or moving it, and a second tap on it deletes the mark.
     await panel(page).locator(".gmark-body").evaluate((b) => (b.scrollTop = b.scrollHeight));
+    const scrolled = await layout();
     await bin(page).click();
-    await expect(confirmRow(page)).toHaveText("Delete M-1?");
-    await expect(confirmRow(page)).toBeInViewport();
+    await expectDeletePill(page);
+    await expect(bin(page)).toBeInViewport();
     l = await layout();
-    const ask = await confirmRow(page).boundingBox();
-    expect(ask.y).toBeGreaterThanOrEqual(l.head.bottom);
-    expect(l.body.y).toBeGreaterThanOrEqual(ask.y + ask.height);
-    expect(l.scroll.top).toBeGreaterThan(0);
+    expect(l.head).toEqual(scrolled.head);
+    expect(l.body).toEqual(scrolled.body);
+    expect(l.scroll.top).toBe(scrolled.scroll.top);
     expect(l.headShown).toEqual([true, true, true, true]);
-    await confirmRow(page).click();
+    await bin(page).click();
     await waitIdle(page);
     await expect(badges(page)).toHaveCount(0);
     expect(gm.marks()).toEqual([]);
@@ -2443,7 +2482,7 @@ test.describe("saved-mark menu", () => {
       expect(await overlayState(page)).toBe("menu");
       await expect(panel(page).locator(".gmark-title")).toHaveText("M-1");
       await expect(badges(page)).toHaveText(["1"]);
-      await expect(confirmRow(page)).toHaveCount(0);
+      expect(await binLook(page)).toMatchObject(ROUND_BIN);
       expect(gm.marks()).toHaveLength(1);
     });
   });
@@ -2472,7 +2511,7 @@ test.describe("saved-mark menu", () => {
       expect(await page.evaluate(() => [window.targetClicks, window.pageEvents])).toEqual([0, []]);
     });
 
-    test("the header buttons are matching 32-pixel rings with centred icons that ignore page styles", async ({ page, gm }) => {
+    test("the header buttons are matching 42-pixel rings with centred icons that ignore page styles", async ({ page, gm }) => {
       await savedMark(page, gm, true);
       await page.addStyleTag({
         content: "svg, path, circle { display: none !important; stroke: lime !important; fill: red !important; }" +
@@ -2498,7 +2537,7 @@ test.describe("saved-mark menu", () => {
         });
       });
       expect(looks).toEqual(
-        Array(3).fill({ width: 32, height: 32, radius: "50%", border: "1px", background: WHITE, text: "", icon: "block" })
+        Array(3).fill({ width: 42, height: 42, radius: "50%", border: "1px", background: WHITE, text: "", icon: "block" })
       );
       // Record is a red dot; close keeps its quiet grey x.
       expect(await menuRecord(page).evaluate((el) => getComputedStyle(el.querySelector("circle")).fill)).toBe(RED);
@@ -2513,15 +2552,57 @@ test.describe("saved-mark menu", () => {
         const r = svg.getBoundingClientRect();
         return { display: s.display, stroke: s.stroke, fill: s.fill, width: r.width, height: r.height, text: el.textContent };
       });
-      expect(icon).toEqual({ display: "block", stroke: "rgb(31, 35, 40)", fill: "none", width: 18, height: 18, text: "" });
+      expect(icon).toEqual({ display: "block", stroke: "rgb(31, 35, 40)", fill: "none", width: 20, height: 20, text: "" });
+
+      // The pill keeps its own look under the page's button styles.
+      await bin(page).tap();
+      await expectDeletePill(page);
+      await panel(page).locator(".gmark-title").tap();
+      expect(await binLook(page)).toMatchObject(ROUND_BIN);
+      expect(gm.marks()).toHaveLength(1);
+    });
+
+    test("at 360 pixels wide, the header fits on one row, with the Delete? pill too", async ({ page, gm }) => {
+      await page.setViewportSize({ width: 360, height: 740 });
+      await savedMark(page, gm, true);
+      await openMenu(page, true);
+      const row = () =>
+        page.evaluate(() => {
+          const root = document.querySelector("gmark-overlay").shadowRoot;
+          const box = (el) => el.getBoundingClientRect();
+          const p = box(root.querySelector(".gmark-panel"));
+          const head = root.querySelector(".gmark-head");
+          const title = box(root.querySelector(".gmark-title"));
+          const buttons = [".gmark-mrecord", ".gmark-bin", ".gmark-close"].map((s) => box(root.querySelector(s)));
+          const all = [title].concat(buttons);
+          return {
+            panel: { left: p.left, right: p.right },
+            sizes: buttons.map((b) => [b.width, b.height]),
+            // Each item starts after the one before it ends, all in the card.
+            inOrder: all.every((b, i) => i === 0 || b.left >= all[i - 1].right),
+            inside: all.every((b) => b.left >= p.left && b.right <= p.right),
+            oneRow: all.every((b) => b.top < title.bottom && b.bottom > title.top),
+            headHeight: box(head).height,
+            overflow: head.scrollWidth - head.clientWidth,
+            pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth
+          };
+        });
+
+      let r = await row();
+      expect(r.panel).toEqual({ left: 8, right: 352 });
+      for (const [w, h] of r.sizes) {
+        expect(w).toBeGreaterThanOrEqual(40);
+        expect(h).toBeGreaterThanOrEqual(40);
+      }
+      expect(r).toMatchObject({ inOrder: true, inside: true, oneRow: true, overflow: 0, pageOverflow: 0 });
+      const height = r.headHeight;
 
       await bin(page).tap();
-      await expect(confirmRow(page)).toHaveText("Delete M-1?");
-      await panel(page).locator(".gmark-title").tap();
-      await expect(confirmRow(page)).toHaveCount(0);
-      await expect(bin(page).locator("svg")).toHaveCount(1);
-      expect(await binLook(page)).toMatchObject({ width: 32, height: 32 });
-      expect(gm.marks()).toHaveLength(1);
+      await expectDeletePill(page);
+      r = await row();
+      expect(r).toMatchObject({ inOrder: true, inside: true, oneRow: true, overflow: 0, pageOverflow: 0, headHeight: height });
+      expect(r.sizes[0]).toEqual([42, 42]);
+      expect(r.sizes[2]).toEqual([42, 42]);
     });
 
     test("taps elsewhere on a mark still reach the page", async ({ page, gm }) => {

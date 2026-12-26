@@ -143,21 +143,16 @@
     ".gmark-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 12px;",
     "  padding-bottom: 14px; border-bottom: 1px solid #eef0f2; }",
     ".gmark-title { margin: 0; color: #1f2328; font: 500 16px/1.2 " + MONO + "; letter-spacing: 0.04em; }",
-    ".gmark-tools { display: flex; flex: none; gap: 8px; align-items: center; }",
-    // Record, bin, and close are matching rings. The ::after widens each
-    // tap area to 40 pixels without overlapping its neighbour's.
+    ".gmark-tools { display: flex; flex: none; gap: 10px; align-items: center; }",
+    // Record, bin, and close are matching rings, each big enough for a thumb.
     ".gmark-tool { position: relative; display: inline-flex; flex: none; align-items: center;",
-    "  justify-content: center; width: 32px; height: 32px; margin: 0; padding: 0; border: 1px solid #d0d7de;",
+    "  justify-content: center; width: 42px; height: 42px; margin: 0; padding: 0; border: 1px solid #d0d7de;",
     "  border-radius: 50%; background: #fff; color: #1f2328; cursor: pointer; }",
-    ".gmark-tool::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; }",
-    ".gmark-tool .gmark-icon { flex: none; width: 18px; height: 18px; margin: 0; }",
+    ".gmark-tool .gmark-icon, .gmark-tool .gmark-glyph { flex: none; width: 20px; height: 20px; margin: 0; }",
     ".gmark-close { color: #57606a; }",
     ".gmark-menu .gmark-close:hover { color: #1f2328; }",
     ".gmark-notice { flex: none; margin-top: 12px; color: #57606a; font: 13px/1.5 " + MONO + "; }",
     ".gmark-notice:empty { display: none; }",
-    ".gmark-confirm { display: block; width: 100%; min-height: 36px; margin: 0; padding: 6px 12px;",
-    "  border: 0; border-radius: 18px; background: #e5484d; color: #fff;",
-    "  font: 600 14px/1.5 " + SANS + "; cursor: pointer; }",
     ".gmark-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;",
     "  padding-top: 6px; }",
     ".gmark-list { margin: 0; padding: 0; list-style: none; }",
@@ -180,7 +175,9 @@
     ".gmark-menu-uploading .gmark-mrecord::before { content: ''; display: block; box-sizing: border-box;",
     "  border-radius: 50%; }",
     ".gmark-marks.gmark-hidden { display: none; }",
-    ".gmark-bin.gmark-sure { border-color: #e5484d; background: #e5484d; color: #fff; }",
+    // The bin asking "Delete?" is a red pill as tall as the rings.
+    ".gmark-bin.gmark-sure { width: auto; padding: 0 14px; border-color: #e5484d; border-radius: 21px;",
+    "  background: #e5484d; color: #fff; font: 700 14px/1 " + SANS + "; white-space: nowrap; }",
     ".gmark-menu-recording .gmark-bin, .gmark-menu-recording .gmark-close, .gmark-menu-recording .gmark-play,",
     ".gmark-menu-uploading .gmark-bin, .gmark-menu-uploading .gmark-close, .gmark-menu-uploading .gmark-play,",
     ".gmark-deleting .gmark-tool, .gmark-deleting .gmark-close, .gmark-deleting .gmark-play { opacity: 0.5; cursor: default; }"
@@ -1532,11 +1529,6 @@
     head.append(title, tools);
 
     ui.notice = div("gmark-notice");
-    ui.confirm = document.createElement("button");
-    ui.confirm.type = "button";
-    ui.confirm.className = "gmark-confirm";
-    ui.confirm.textContent = "Delete " + m.id + "?";
-    ui.confirm.addEventListener("click", onBin);
 
     ui.menuBody = div("gmark-body");
     ui.plays = [];
@@ -1698,18 +1690,14 @@
       ui.menuRecord.setAttribute("data-state", String(recording));
       ui.menuRecord.replaceChildren(recording ? stopGlyph() : recordGlyph());
     }
+    // The bin itself asks "Delete?" while it waits for its second tap. Its
+    // content is only changed when it differs.
     ui.bin.classList.toggle("gmark-sure", menu.sure);
-    if (!ui.bin.firstChild) ui.bin.appendChild(binIcon());
+    if (menu.sure && ui.bin.textContent !== "Delete?") ui.bin.textContent = "Delete?";
+    else if (!menu.sure && !ui.bin.querySelector("svg")) ui.bin.replaceChildren(binIcon());
     setLabel(ui.bin, "gmark: delete " + menu.id);
-    // The notice below the header shows the delete question, or what the
-    // menu is busy with. It is only changed when it differs, so a tap on
-    // the question is never cut short by a redraw.
-    var notice = menu.sure ? "sure" : NOTICES[state] || "";
-    if (ui.notice.getAttribute("data-shows") !== notice) {
-      ui.notice.setAttribute("data-shows", notice);
-      if (notice === "sure") ui.notice.replaceChildren(ui.confirm);
-      else ui.notice.textContent = notice;
-    }
+    var notice = NOTICES[state] || "";
+    if (ui.notice.textContent !== notice) ui.notice.textContent = notice;
     ui.plays.forEach(function (p) {
       var on = !!playing && playing.k === p.k;
       var mode = !on ? "idle" : playing.source ? "playing" : "loading";
@@ -1733,6 +1721,7 @@
       return;
     }
     if (state !== "menu") return;
+    if (menu.sure) notSure();
     stopPlaying();
     startRecording("menu-recording");
   }
@@ -1770,9 +1759,9 @@
     );
   }
 
-  // The bin needs a second tap, on the bin or on the "Delete M-7?" question
-  // below the header. Any other tap, in the menu or on the page, takes the
-  // first one back.
+  // The bin needs a second tap: the first turns it into a "Delete?" pill in
+  // place. Any other tap, in the menu or on the page, takes the first one
+  // back, as do starting a recording and closing the menu.
   function onBin() {
     if (state !== "menu") return;
     if (!menu.sure) {
@@ -1788,7 +1777,11 @@
 
   function onAnyDown(e) {
     var path = e.composedPath();
-    if (!menu || path.indexOf(ui.bin) !== -1 || path.indexOf(ui.confirm) !== -1) return;
+    if (!menu || path.indexOf(ui.bin) !== -1) return;
+    notSure();
+  }
+
+  function notSure() {
     menu.sure = false;
     window.removeEventListener("pointerdown", onAnyDown, true);
     updateMenuButtons();
