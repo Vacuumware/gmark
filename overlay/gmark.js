@@ -17,9 +17,6 @@
   var BASE = new URL(script.src).origin;
 
   var TOKEN_KEY = "gmark.token";
-  // Previews switched off in this tab: sessionStorage, so the choice lasts
-  // across reloads of the tab but never reaches the server or other tabs.
-  var PREVIEWS_OFF_KEY = "gmark.previewsOff";
   var FRAGMENT = "#gmark=";
   var TOKEN_HEADER = "X-Gmark-Token";
   var DRAG_MIN = 10; // CSS pixels
@@ -47,7 +44,6 @@
   var NOT_DELETED = "mark not deleted";
   var DELETE_NOT_CONFIRMED = "delete not confirmed";
   var CANNOT_PLAY = "voice note cannot be played";
-  var NO_SESSION_STORAGE = "script previews can be switched only when this tab can store data";
   var RFC3339 = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/;
 
   var HOST_STYLE = {
@@ -168,18 +164,14 @@
     ".gmark-list li { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px 0;",
     "  overflow-wrap: anywhere; }",
     ".gmark-list li + li { border-top: 1px solid #eef0f2; }",
-    ".gmark-label, .gmark-num { color: #1f2328; font: 13px/1.5 " + MONO + "; }",
-    ".gmark-num { flex: none; min-width: 32px; text-align: center; }",
+    ".gmark-label { color: #1f2328; font: 13px/1.5 " + MONO + "; }",
     ".gmark-size, .gmark-loading { flex: none; color: #57606a; font: 12px/1.5 " + MONO + "; }",
     ".gmark-loading:empty { display: none; }",
     ".gmark-empty { margin: 8px 0 0; }",
-    ".gmark-play, .gmark-eye { display: inline-flex; flex: none; align-items: center; justify-content: center;",
+    ".gmark-play { display: inline-flex; flex: none; align-items: center; justify-content: center;",
     "  width: 32px; height: 32px; margin: 0; padding: 0; border: 1px solid #d0d7de; border-radius: 50%;",
     "  background: #fff; color: #1f2328; cursor: pointer; }",
     ".gmark-play[data-state='loading'] { border-style: dashed; color: #8c959f; }",
-    ".gmark-eye .gmark-icon { flex: none; width: 18px; height: 18px; margin: 0; }",
-    ".gmark-eye[aria-pressed='true'] { border-style: dashed; background: #f6f8fa; color: #8c959f; }",
-    ".gmark-off .gmark-num, .gmark-off .gmark-summary { color: #8c959f; }",
     ".gmark-glyph { display: block; flex: none; width: 16px; height: 16px; fill: currentColor; stroke: none; }",
     ".gmark-icon { display: block; width: 22px; height: 22px; margin: auto; fill: none; stroke: currentColor;",
     "  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }",
@@ -190,7 +182,6 @@
     ".gmark-marks.gmark-hidden { display: none; }",
     ".gmark-bin.gmark-sure { border-color: #e5484d; background: #e5484d; color: #fff; }",
     ".gmark-menu-recording .gmark-bin, .gmark-menu-recording .gmark-close, .gmark-menu-recording .gmark-play,",
-    ".gmark-menu-recording .gmark-eye, .gmark-menu-uploading .gmark-eye, .gmark-deleting .gmark-eye,",
     ".gmark-menu-uploading .gmark-bin, .gmark-menu-uploading .gmark-close, .gmark-menu-uploading .gmark-play,",
     ".gmark-deleting .gmark-tool, .gmark-deleting .gmark-close, .gmark-deleting .gmark-play { opacity: 0.5; cursor: default; }"
   ].join("\n");
@@ -256,10 +247,6 @@
   // applied twice, even after the overlay turns off and on again, or
   // client-side navigation leaves the page and comes back.
   var applied = {};
-  // The previews switched off with their eye button, by "M-7:2", each with
-  // the page URL of its mark. Kept in sessionStorage when it can be, else
-  // only for this page load.
-  var previewsOff = readPreviewsOff();
   var msgTimer = 0;
   var loadSeq = 0;
   var saveSeq = 0; // a save whose number is no longer saveSeq is ignored
@@ -1230,8 +1217,8 @@
     return null;
   }
 
-  // removeMark takes a deleted mark and its previews off the page, forgets
-  // which of its previews were switched off, and closes its menu.
+  // removeMark takes a deleted mark and its previews off the page and closes
+  // its menu.
   function removeMark(id) {
     ignorePendingLoads();
     var d = drawnMark(id);
@@ -1241,9 +1228,6 @@
     }
     if (menu && menu.id === id) setState("idle");
     removePreviews(id);
-    forgetPreviewsOff(function (key) {
-      return key.split(":")[0] === id;
-    });
   }
 
   // --- previews ---
@@ -1263,9 +1247,7 @@
   // the returned promise settles when the batch is done. A preview script
   // that navigates stops the batch: the rest wait until the page is back on
   // url, and the marks are loaded again. So does a change to the marks while
-  // a script loads, such as a delete, or the overlay turning off. Previews
-  // switched off in this tab are skipped, so no poll or new proposal turns
-  // them back on.
+  // a script loads, such as a delete, or the overlay turning off.
   function updatePreviews(list, url) {
     var listed = {};
     var todo = [];
@@ -1282,9 +1264,6 @@
       if (a.url === url && !listed[a.id]) gone[a.id] = true;
     });
     Object.keys(gone).forEach(removePreviews);
-    forgetPreviewsOff(function (key) {
-      return previewsOff[key] === url && !listed[key.split(":")[0]];
-    });
     todo.sort(function (a, b) {
       return a.preview.order - b.preview.order;
     });
@@ -1300,15 +1279,13 @@
     var next = function () {
       while (i < todo.length) {
         var t = todo[i++];
-        // Read now, not when the batch began: the eye button may have
-        // applied it while the batch waited for a script.
         var a = applied[t.id + "/" + t.preview.number];
         var wait = null;
         if (!a) {
-          if (!isPreviewOff(t.id, t.preview.number)) wait = applyPreview(t.id, url, t.preview);
+          wait = applyPreview(t.id, url, t.preview);
         } else if (a.hidden && !a.removed) {
           a.hidden = false;
-          placeStyle(a, true);
+          placeStyle(a);
         }
         if (wait) {
           return wait.then(function (done) {
@@ -1334,7 +1311,7 @@
     applied[key] = a;
     if (p.css) {
       a.style = previewStyle(key, p.css);
-      placeStyle(a, true);
+      placeStyle(a);
     }
     if (!p.script) return null;
     return runScript(key, p.guid, url).then(function (done) {
@@ -1479,109 +1456,26 @@
   }
 
   // placeStyle puts a preview style in its place in the proposal order,
-  // among the preview styles of its kind on the page. A style switched back
-  // on by the eye button goes just after the one with the closest earlier
-  // order, else just before the one with the closest later order, else at
-  // the end. A style a batch applies or puts back goes just before the one
+  // among the preview styles of its kind on the page: just before the one
   // with the closest later order, else at the end, so it still follows the
-  // page's own styles; a later one can already be on when the eye button
-  // switched it on while the batch waited for a script. Only this style
-  // moves; every other style, the page's own included, stays where it is.
-  function placeStyle(a, fromBatch) {
-    var prev = null;
+  // page's own styles. Only this style moves; every other style, the page's
+  // own included, stays where it is.
+  function placeStyle(a) {
     var next = null;
     Object.keys(applied).forEach(function (key) {
       var b = applied[key];
       if (b === a || !b.style || !styleOn(b.style) || isSheet(b.style) !== isSheet(a.style)) return;
-      if (b.order < a.order && (!prev || b.order > prev.order)) prev = b;
       if (b.order > a.order && (!next || b.order < next.order)) next = b;
     });
-    if (fromBatch) prev = null;
-    if (!prev && !next) {
+    if (!next) {
       appendStyle(a.style);
     } else if (isSheet(a.style)) {
       var list = withoutSheet(a.style);
-      var at = prev ? list.indexOf(prev.style) + 1 : list.indexOf(next.style);
-      list.splice(at, 0, a.style);
+      list.splice(list.indexOf(next.style), 0, a.style);
       document.adoptedStyleSheets = list;
-    } else if (prev) {
-      prev.style.parentNode.insertBefore(a.style, prev.style.nextSibling);
     } else {
       next.style.parentNode.insertBefore(a.style, next.style);
     }
-  }
-
-  // --- previews switched off in this tab ---
-
-  function readPreviewsOff() {
-    try {
-      var v = JSON.parse(sessionStorage.getItem(PREVIEWS_OFF_KEY) || "{}");
-      return v && typeof v === "object" && !Array.isArray(v) ? v : {};
-    } catch (e) {
-      return {};
-    }
-  }
-
-  // savePreviewsOff reports whether the list reached sessionStorage.
-  function savePreviewsOff() {
-    try {
-      if (Object.keys(previewsOff).length) sessionStorage.setItem(PREVIEWS_OFF_KEY, JSON.stringify(previewsOff));
-      else sessionStorage.removeItem(PREVIEWS_OFF_KEY);
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  function isPreviewOff(id, number) {
-    return Object.prototype.hasOwnProperty.call(previewsOff, id + ":" + number);
-  }
-
-  // forgetPreviewsOff drops the entries whose key matches, such as those of
-  // a deleted mark.
-  function forgetPreviewsOff(match) {
-    var changed = false;
-    Object.keys(previewsOff).forEach(function (key) {
-      if (!match(key)) return;
-      delete previewsOff[key];
-      changed = true;
-    });
-    if (changed) savePreviewsOff();
-  }
-
-  // onEye switches preview p of mark id off or on. A CSS preview changes at
-  // once, in its place in the proposal order. A script cannot be taken back
-  // or run out of order, so a preview with a script reloads the page, which
-  // then applies only the previews that are on. If sessionStorage cannot
-  // keep the choice, a reload would forget it, so nothing changes.
-  function onEye(id, p) {
-    if (state !== "menu") return;
-    var key = id + ":" + p.number;
-    var off = !isPreviewOff(id, p.number);
-    if (off) previewsOff[key] = lastURL;
-    else delete previewsOff[key];
-    var saved = savePreviewsOff();
-    if (p.script) {
-      if (saved) {
-        location.reload();
-        return;
-      }
-      if (off) delete previewsOff[key];
-      else previewsOff[key] = lastURL;
-      showMessage(NO_SESSION_STORAGE, 4000);
-      return;
-    }
-    var a = applied[id + "/" + p.number];
-    if (off) {
-      if (a && a.style) removeStyle(a.style);
-    } else if (!a) {
-      applyPreview(id, lastURL, p);
-      a = applied[id + "/" + p.number];
-      if (a.style) placeStyle(a, false);
-    } else if (a.style && !a.removed) {
-      placeStyle(a, false);
-    }
-    updateMenuButtons();
   }
 
   // --- the mark's menu ---
@@ -1646,7 +1540,6 @@
 
     ui.menuBody = div("gmark-body");
     ui.plays = [];
-    ui.eyes = [];
     var items = timeline(m);
     if (!items.length) {
       var none = document.createElement("p");
@@ -1659,7 +1552,7 @@
       items.forEach(function (entry) {
         var li = document.createElement("li");
         if (entry.voice) voiceRow(li, entry.item);
-        else previewRow(li, m.id, entry.item);
+        else previewRow(li, entry.item);
         ul.appendChild(li);
       });
       ui.menuBody.appendChild(ul);
@@ -1693,19 +1586,9 @@
     return (n / (1024 * 1024)).toFixed(1) + " MB";
   }
 
-  // previewRow reads "<k>. <summary>", after the eye button that switches
-  // the preview off and on. The space between the two spans is not drawn
-  // in the flex row, where the gap spaces them, but keeps the row's text
-  // whole.
-  function previewRow(li, id, v) {
-    var eye = document.createElement("button");
-    eye.type = "button";
-    eye.className = "gmark-eye";
-    eye.addEventListener("click", function () {
-      onEye(id, v);
-    });
-    ui.eyes.push({ id: id, k: v.number, el: eye, li: li });
-    li.append(eye, span("gmark-num", v.number + "."), " ", span("gmark-summary", v.summary));
+  // previewRow shows only the preview's summary.
+  function previewRow(li, v) {
+    li.append(span("gmark-summary", v.summary));
   }
 
   function span(className, text) {
@@ -1757,13 +1640,6 @@
       "M3 6h18M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6" +
         "M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13M10 11v6M14 11v6"
     );
-  }
-
-  // eyeIcon draws an open eye, with a slash across it when shut. Both are
-  // symmetric about the grid's centre, so they sit centred in the button.
-  function eyeIcon(shut) {
-    var eye = "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0z";
-    return icon(shut ? eye + "M3 3l18 18" : eye);
   }
 
   // icon draws an outline icon from one SVG path on a 24 x 24 grid.
@@ -1834,16 +1710,6 @@
       if (notice === "sure") ui.notice.replaceChildren(ui.confirm);
       else ui.notice.textContent = notice;
     }
-    // aria-pressed is "true" while the preview is switched off, as the
-    // button's job is to hide it.
-    ui.eyes.forEach(function (e) {
-      var off = isPreviewOff(e.id, e.k);
-      e.li.classList.toggle("gmark-off", off);
-      if (e.el.getAttribute("aria-pressed") === String(off)) return;
-      e.el.setAttribute("aria-pressed", String(off));
-      e.el.replaceChildren(eyeIcon(off));
-      setLabel(e.el, (off ? "gmark: show preview " : "gmark: hide preview ") + e.k + " of " + e.id);
-    });
     ui.plays.forEach(function (p) {
       var on = !!playing && playing.k === p.k;
       var mode = !on ? "idle" : playing.source ? "playing" : "loading";
